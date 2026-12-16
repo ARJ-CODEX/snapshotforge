@@ -1,0 +1,448 @@
+'use strict';
+const api = window.snapshotForge;
+const $ = sel => document.querySelector(sel);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
+  c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const nf = new Intl.NumberFormat('en-US');
+const fmtN = n => nf.format(Number(n) || 0);
+function fmtBytes(bytes) {
+  let n = Number(bytes) || 0; const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']; let i = 0;
+  while (Math.abs(n) >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${new Intl.NumberFormat('en-US', { maximumFractionDigits: i === 0 || n >= 100 ? 0 : 1 }).format(n)} ${units[i]}`;
+}
+const fmtDate = iso => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? 'Unknown date' : new Intl.DateTimeFormat('en-US', {
+    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  }).format(d);
+};
+let toastTimer = null;
+function toast(msg) {
+  const el = $('#toast'); el.textContent = msg; el.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 5200);
+}
+function modal(html) {
+  $('#modalRoot').innerHTML = `<div class="modal-back"><div class="modal" role="dialog" aria-modal="true">${html}</div></div>`;
+  const close = () => { $('#modalRoot').innerHTML = ''; };
+  $('.modal-back').addEventListener('click', e => { if (e.target.classList.contains('modal-back')) close(); });
+  return close;
+}
+function confirmModal(title, bodyHtml, confirmText, danger = false) {
+  return new Promise(resolve => {
+    const close = modal(`<h2>${esc(title)}</h2>${bodyHtml}
+      <div class="row" style="margin-top:18px;justify-content:flex-end">
+      <button class="btn ghost" id="mCancel">Close</button>
+      <button class="btn ${danger ? 'danger' : ''}" id="mOk">${esc(confirmText)}</button></div>`);
+    $('#mCancel').onclick = () => { close(); resolve(false); };
+    $('#mOk').onclick = () => {
+      const ack = $('#delAck');
+      if (ack && !ack.checked) { toast('Tick the confirmation box first.'); return; }
+      close(); resolve(true);
+    };
+    $('#mOk').focus();
+  });
+}
+
+const state = {
+  view: 'overview', history: [], settings: { sources: [], dest: '', label: '' },
+  snapshots: [], storage: null, fs: null, preview: null, busy: false,
+};
+const VIEWS = [
+  ['overview', 'Overview', 'Storage, filesystem, and honest limits'],
+  ['create', 'Create snapshot', 'Dry-run preview first, then atomic publish'],
+  ['snapshots', 'Snapshots', 'Verify, restore, compare, and delete'],
+  ['compare', 'Compare', 'Added, changed, and removed between two snapshots'],
+  ['prune', 'Prune & schedule', 'Retention preview and schedule snippets'],
+  ['guide', 'Guide', 'Complete user guide'],
+  ['support', 'Support & Pro', 'Free app, planned Pro path'],
+];
+function renderNav() {
+  $('#nav').innerHTML = VIEWS.map(([id, label]) =>
+    `<button class="nav-item ${state.view === id ? 'active' : ''}" data-view="${id}">
+     <span class="dot"></span>${label}</button>`).join('');
+  document.querySelectorAll('.nav-item').forEach(b => b.onclick = () => go(b.dataset.view));
+}
+function go(view, push = true) {
+  if (push && state.view !== view) state.history.push(state.view);
+  state.view = view;
+  const meta = VIEWS.find(v => v[0] === view);
+  $('#viewTitle').textContent = meta[1];
+  $('#viewSub').textContent = meta[2];
+  $('#backBtn').hidden = state.history.length === 0;
+  $('#drawer').classList.remove('open'); $('#scrim').hidden = true;
+  renderNav();
+  render();
+}
+async function loadSnapshots() {
+  if (!state.settings.dest) { state.snapshots = []; state.storage = null; return; }
+  const r = await api.list(state.settings.dest);
+  state.snapshots = r.snapshots; state.storage = r.storage; state.fs = r.fs;
+}
+const honesty = `<div class="banner"><strong>File-level snapshots, not system rollback.</strong>
+  SnapshotForge protects the folders you choose. It cannot restore a bootable
+  operating system. Snapshots are <strong>unencrypted</strong> — protect the
+  destination disk accordingly.</div>`;
+
+function viewOverview() {
+  const s = state.storage;
+  const latest = state.snapshots[0];
+  return `${honesty}
+  <div class="grid">
+    <div class="card"><h3>Snapshots</h3><div class="stat">${fmtN(state.snapshots.length)}</div>
+      <p>${latest ? `Latest: ${esc(latest.label)} · ${fmtDate(latest.createdAt)}` : 'No snapshots yet at the chosen destination.'}</p>
+      <div class="row"><button class="btn" data-go="create">Create snapshot</button>
+      <button class="btn ghost" data-go="snapshots">Browse snapshots</button></div></div>
+    <div class="card"><h3>Storage overview</h3>
+      ${s ? `<p>Apparent size: <strong>${fmtBytes(s.apparentBytes)}</strong><br>
+      Estimated unique data: <strong>${fmtBytes(s.estimatedUniqueBytes)}</strong><br>
+      Saved by hardlinks: <strong>${fmtBytes(s.linkedBytes)}</strong><br>
+      Actual repository usage: <strong>${fmtBytes(s.repoBytes)}</strong>
+      (${fmtN(s.repoFiles)} files, ${fmtN(s.hardlinkDuplicates)} hardlink duplicates)</p>`
+      : '<p>Choose a destination in Create to see storage usage.</p>'}</div>
+    <div class="card"><h3>Filesystem awareness</h3>
+      <p>Destination: <span class="mono">${esc(state.settings.dest || 'Not chosen')}</span><br>
+      Filesystem: <span class="pill">${esc(state.fs ? state.fs.type : 'unknown')}</span>
+      ${state.fs && state.fs.mount ? `mounted at <span class="mono">${esc(state.fs.mount)}</span>` : ''}<br>
+      Free space: <strong>${state.fs && state.fs.freeBytes != null ? fmtBytes(state.fs.freeBytes) : 'unknown'}</strong></p>
+      <p>Even on btrfs these are file-level copies with hardlinks, not
+      subvolume snapshots and not bootable rollback.</p></div>
+    <div class="card"><h3>How it protects you</h3><ul class="tight">
+      <li>Dry-run preview with exact copy vs. hardlink counts</li>
+      <li>SHA-256 manifest and one-click integrity verification</li>
+      <li>Atomic publish; cancel and disk-full never fake success</li>
+      <li>Restore never deletes or overwrites existing files</li>
+      <li>Fully offline. No account, no tracking.</li></ul></div>
+  </div>`;
+}
+function viewCreate() {
+  const p = state.preview;
+  return `${honesty}<div class="card">
+    <h2>Source folders</h2>
+    <div id="srcList">${state.settings.sources.map((s, i) =>
+      `<div class="row" style="margin:6px 0"><span class="mono" style="flex:1">${esc(s)}</span>
+       <button class="btn ghost small" data-remove-src="${i}">Remove</button></div>`).join('')
+      || '<p class="muted">No source folders yet.</p>'}</div>
+    <div class="row"><button class="btn ghost" id="addSrc">Add source folder…</button></div>
+    <label class="field"><span>Destination folder (snapshots live here; use a different disk if possible)</span>
+      <input type="text" id="destInput" value="${esc(state.settings.dest)}" placeholder="/media/backup/snapshotforge"></label>
+    <div class="row"><button class="btn ghost" id="pickDest">Choose destination…</button></div>
+    <label class="field"><span>Label</span>
+      <input type="text" id="labelInput" maxlength="120" value="${esc(state.settings.label || '')}" placeholder="Before upgrade"></label>
+    <label class="field"><span>Notes (optional)</span>
+      <textarea id="notesInput" maxlength="2000" placeholder="What changed, why this snapshot matters…"></textarea></label>
+    <div class="row">
+      <button class="btn" id="previewBtn" ${state.busy ? 'disabled' : ''}>Dry-run preview</button>
+      <button class="btn danger" id="cancelBtn" ${state.busy ? '' : 'disabled'}>Cancel</button>
+    </div>
+    <div id="jobArea">${state.busy ? '<div class="progress"><div id="jobBar"></div></div><p class="muted" id="jobText">Working…</p>' : ''}</div>
+    <div id="previewArea">${p ? previewHtml(p) : ''}</div>
+  </div>`;
+}
+function previewHtml(p) {
+  const t = p.totals;
+  return `<h3 style="margin-top:22px">Preview — nothing written yet</h3>
+  <div class="table-wrap"><table><tbody>
+    <tr><th>Files</th><td>${fmtN(t.files)} (${fmtBytes(t.bytes)})</td>
+        <th>Folders / symlinks</th><td>${fmtN(t.dirs)} / ${fmtN(t.symlinks)}</td></tr>
+    <tr><th>To copy</th><td>${fmtN(t.copiedFiles)} files · ${fmtBytes(t.copiedBytes)}</td>
+        <th>To hardlink</th><td>${fmtN(t.linkedFiles)} files · ${fmtBytes(t.linkedBytes)}</td></tr>
+    <tr><th>Previous snapshot</th><td>${p.previousId ? esc(p.previousId) : 'None — first snapshot copies everything'}</td>
+        <th>Hash engine</th><td>${esc(p.hashEngine)}</td></tr>
+    <tr><th>Destination filesystem</th><td>${esc(p.fs.type)}${p.destExists ? '' : ' (folder will be created)'}</td>
+        <th>Free space</th><td>${p.freeBytes == null ? 'unknown' : fmtBytes(p.freeBytes)}
+        ${p.enoughSpace === false ? '<span class="bad">— not enough</span>' : ''}</td></tr>
+    ${t.skipped ? `<tr><th>Skipped</th><td colspan="3">${fmtN(t.skipped)} special or unreadable entries (reported, never silently included)</td></tr>` : ''}
+  </tbody></table></div>
+  <p class="muted">This preview plan expires in five minutes. If files change, creation stops and asks for a fresh preview.</p>
+  <button class="btn" id="createBtn" ${p.enoughSpace === false ? 'disabled' : ''}>Create snapshot</button>`;
+}
+function snapshotRows() {
+  if (!state.snapshots.length) {
+    return `<div class="empty">No snapshots at <span class="mono">${esc(state.settings.dest || 'the destination')}</span> yet.
+      <br><br><button class="btn" data-go="create">Create the first snapshot</button></div>`;
+  }
+  return `<div class="table-wrap"><table><thead><tr>
+    <th>Snapshot</th><th>Date</th><th>Files</th><th>Size</th><th>New data</th><th>Actions</th></tr></thead>
+    <tbody>${state.snapshots.map(s => `<tr>
+      <td><strong>${esc(s.label)}</strong><br><span class="mono muted">${esc(s.id)}</span>
+        ${s.notes ? `<br><span class="muted">${esc(s.notes)}</span>` : ''}
+        <br><span class="pill red">unencrypted</span> <span class="pill">${esc(s.fsType || 'unknown fs')}</span></td>
+      <td>${fmtDate(s.createdAt)}</td>
+      <td>${fmtN(s.totals.files)}</td>
+      <td>${fmtBytes(s.totals.bytes)}</td>
+      <td>${fmtBytes(s.totals.copiedBytes)}<br><span class="muted">${fmtBytes(s.totals.linkedBytes)} linked</span></td>
+      <td><div class="row">
+        <button class="btn ghost small" data-verify="${esc(s.id)}">Verify</button>
+        <button class="btn ghost small" data-restore="${esc(s.id)}">Restore…</button>
+        <button class="btn danger small" data-delete="${esc(s.id)}">Delete…</button>
+      </div></td></tr>`).join('')}</tbody></table></div>`;
+}
+function viewSnapshots() {
+  return `${honesty}<div class="card"><h2>Snapshots at destination</h2>
+    <p class="mono muted">${esc(state.settings.dest || 'No destination chosen — set one in Create.')}</p>
+    ${snapshotRows()}</div>`;
+}
+function viewCompare() {
+  const opts = sel => state.snapshots.map(s =>
+    `<option value="${esc(s.id)}" ${s.id === sel ? 'selected' : ''}>${esc(s.label)} · ${fmtDate(s.createdAt)}</option>`).join('');
+  const a = state.snapshots[1] ? state.snapshots[1].id : (state.snapshots[0] || {}).id;
+  const b = state.snapshots[0] ? state.snapshots[0].id : '';
+  return `<div class="card"><h2>Compare two snapshots</h2>
+    ${state.snapshots.length < 2 ? '<p class="muted">Create at least two snapshots to compare them.</p>' : `
+    <label class="field"><span>Older snapshot</span><select id="cmpA">${opts(a)}</select></label>
+    <label class="field"><span>Newer snapshot</span><select id="cmpB">${opts(b)}</select></label>
+    <button class="btn" id="cmpBtn">Compare</button>
+    <div id="cmpResult" style="margin-top:16px"></div>`}</div>`;
+}
+function viewPrune() {
+  return `<div class="card"><h2>Prune old snapshots</h2>
+    <p>Preview first. The newest snapshot is always kept. Deletion needs a
+    separate explicit confirmation and is permanent.</p>
+    <label class="field"><span>Keep newest</span>
+      <input type="number" id="keepN" min="1" max="1000" value="5"></label>
+    <label class="field"><span>Also prune older than days (0 = off)</span>
+      <input type="number" id="olderDays" min="0" max="36500" value="0"></label>
+    <button class="btn" id="pruneBtn">Preview prune</button>
+    <div id="pruneResult" style="margin-top:16px"></div></div>
+  <div class="card" style="margin-top:16px"><h2>Schedule hint</h2>
+    <p>SnapshotForge generates schedule text for your review. It never
+    installs a cron job or systemd timer silently.</p>
+    <div class="row">
+      <label class="field" style="flex:1"><span>Hour (0–23)</span><input type="number" id="schedHour" min="0" max="23" value="2"></label>
+      <label class="field" style="flex:1"><span>Minute (0–59)</span><input type="number" id="schedMin" min="0" max="59" value="30"></label>
+    </div>
+    <button class="btn" id="schedBtn">Generate snippets</button>
+    <div id="schedResult" style="margin-top:16px"></div></div>`;
+}
+function viewSupport() {
+  return `<div class="grid">
+    <div class="card"><h2>Free and complete</h2>
+      <p>Every feature in this release is free: incremental snapshots,
+      verification, compare, safe restore, prune, and schedule snippets.
+      There is no account and no checkout.</p></div>
+    <div class="card"><h2>Pro &amp; sponsor — planned</h2>
+      <p>A Pro tier and sponsor path are planned for a future release.
+      Nothing is for sale in 1.0.0, no wallet or payment details are shown,
+      and no feature is locked behind a placeholder.</p>
+      <button class="btn ghost" id="githubBtn">Project on GitHub</button>
+      <p class="mono muted">https://github.com/ARJ-CODEX/snapshotforge</p></div>
+    <div class="card"><h2>About</h2>
+      <p>SnapshotForge 1.0.0 · FORGE brand · Owner and sole credit: A.R.J.<br>
+      Proprietary A.R.J license. Unsigned Linux builds; verify SHA256SUMS
+      from the release before installing.</p></div></div>`;
+}
+
+async function saveSettings() { await api.saveSettings(state.settings).catch(() => {}); }
+function setBusy(busy, text) {
+  state.busy = busy;
+  const area = $('#jobArea');
+  if (area) area.innerHTML = busy
+    ? `<div class="progress"><div id="jobBar"></div></div><p class="muted" id="jobText">${esc(text || 'Working…')}</p>` : '';
+  const c = $('#cancelBtn'); if (c) c.disabled = !busy;
+  const p = $('#previewBtn'); if (p) p.disabled = busy;
+}
+api.onProgress(({ phase, done, total, rel }) => {
+  const bar = $('#jobBar'), text = $('#jobText');
+  if (bar && total) bar.style.width = `${Math.round(100 * done / total)}%`;
+  if (text) text.textContent = `${phase}: ${fmtN(done)} / ${fmtN(total)}${rel ? ` · ${rel}` : ''}`;
+});
+
+async function doPreview() {
+  state.settings.dest = $('#destInput').value.trim();
+  state.settings.label = $('#labelInput').value;
+  await saveSettings();
+  setBusy(true, 'Scanning and hashing (dry run, nothing written)…');
+  try {
+    state.preview = await api.preview({
+      sources: state.settings.sources, dest: state.settings.dest,
+      label: state.settings.label, notes: $('#notesInput').value,
+    });
+    $('#previewArea').innerHTML = previewHtml(state.preview);
+    wireCreate();
+    toast('Preview ready. Nothing was written.');
+  } catch (e) { toast(e.message); }
+  finally { setBusy(false); }
+}
+async function doCreate() {
+  const p = state.preview;
+  if (!p) return;
+  const ok = await confirmModal('Create this snapshot?',
+    `<p>${fmtN(p.totals.copiedFiles)} files (${fmtBytes(p.totals.copiedBytes)}) will be copied and
+     ${fmtN(p.totals.linkedFiles)} hardlinked into
+     <span class="mono">${esc(state.settings.dest)}</span>.</p>
+     <p>The snapshot is unencrypted and file-level only — not bootable system rollback.</p>`,
+    'Create snapshot');
+  if (!ok) return;
+  setBusy(true, 'Creating snapshot…');
+  try {
+    const r = await api.create({ token: p.token });
+    state.preview = null;
+    await loadSnapshots();
+    toast(`Snapshot ${r.id} created: ${fmtBytes(r.totals.copiedBytes)} copied, ${fmtBytes(r.totals.linkedBytes)} hardlinked.`);
+    go('snapshots');
+  } catch (e) { toast(e.message); }
+  finally { setBusy(false); }
+}
+async function doVerify(id) {
+  toast('Verifying SHA-256 manifest…');
+  try {
+    const r = await api.verify({ dest: state.settings.dest, id });
+    await confirmModal(r.ok ? 'Integrity verified' : 'Integrity problems found',
+      r.ok ? `<p class="ok">All ${fmtN(r.checkedFiles)} files match the SHA-256 manifest
+        (${esc(r.hashEngine)}). No tampering or damage detected.</p>`
+        : `<p class="bad">${fmtN(r.problemCount)} problem(s). Treat this snapshot as untrusted.</p>
+           <ul class="tight">${r.problems.map(p => `<li><span class="mono">${esc(p.rel)}</span> — ${esc(p.problem)}</li>`).join('')}</ul>`,
+      'Close', !r.ok);
+  } catch (e) { toast(e.message); }
+}
+async function doRestore(id) {
+  const target = await api.pickFolder('Choose restore location (existing files are never overwritten)');
+  if (!target) return;
+  try {
+    const plan = await api.restorePlan({ dest: state.settings.dest, id, target });
+    const ok = await confirmModal('Restore this snapshot?',
+      `<p>Restore <strong>${fmtN(plan.restoreFiles)} files (${fmtBytes(plan.restoreBytes)})</strong>
+       into <span class="mono">${esc(plan.target)}</span>.</p>
+       <p>${fmtN(plan.conflicts)} existing file(s) conflict and will be
+       <strong>skipped, never deleted or overwritten</strong>.
+       ${fmtN(plan.refusedLinks)} symbolic link(s) escape the target and will be refused.</p>
+       ${plan.conflictSamples.length ? `<ul class="tight">${plan.conflictSamples.map(c => `<li class="mono">${esc(c)}</li>`).join('')}</ul>` : ''}`,
+      'Restore now');
+    if (!ok) return;
+    const r = await api.restoreExecute({ token: plan.token });
+    toast(`Restored ${fmtN(r.restored)} items (${fmtBytes(r.restoredBytes)}); skipped ${fmtN(r.skippedExisting)} existing; refused ${fmtN(r.refusedLinks)} links.`);
+  } catch (e) { toast(e.message); }
+}
+async function doDelete(ids, title) {
+  try {
+    const plan = await api.deletePlan({ dest: state.settings.dest, ids });
+    const ok = await confirmModal(title,
+      `<p>Permanently delete ${fmtN(plan.snapshots.length)} snapshot(s)?</p>
+       <ul class="tight">${plan.snapshots.map(s => `<li><strong>${esc(s.label)}</strong>
+         <span class="mono muted">${esc(s.id)}</span> · ${fmtDate(s.createdAt)} · ${fmtBytes(s.bytes)}</li>`).join('')}</ul>
+       <p>Hardlinked content shared with other snapshots survives. This cannot be undone.</p>
+       <label class="check"><input type="checkbox" id="delAck">
+       <span>I understand this deletion is permanent.</span></label>`,
+      'Delete permanently', true);
+    if (!ok) return;
+    const r = await api.deleteExecute({ token: plan.token });
+    await loadSnapshots(); render();
+    const failed = r.results.filter(x => !x.ok);
+    toast(failed.length ? `Deleted with ${failed.length} failure(s): ${failed[0].error}`
+      : `Deleted ${fmtN(r.results.length)} snapshot(s).`);
+  } catch (e) { toast(e.message); }
+}
+
+function wireCreate() {
+  const add = $('#addSrc');
+  if (add) add.onclick = async () => {
+    const folder = await api.pickFolder('Choose a source folder');
+    if (folder && !state.settings.sources.includes(folder)) {
+      state.settings.sources.push(folder); state.preview = null;
+      await saveSettings(); render();
+    }
+  };
+  document.querySelectorAll('[data-remove-src]').forEach(b => b.onclick = async () => {
+    state.settings.sources.splice(Number(b.dataset.removeSrc), 1);
+    state.preview = null; await saveSettings(); render();
+  });
+  const pick = $('#pickDest');
+  if (pick) pick.onclick = async () => {
+    const folder = await api.pickFolder('Choose destination folder');
+    if (folder) { state.settings.dest = folder; state.preview = null; await saveSettings(); render(); }
+  };
+  const prev = $('#previewBtn'); if (prev) prev.onclick = doPreview;
+  const create = $('#createBtn'); if (create) create.onclick = doCreate;
+  const cancel = $('#cancelBtn'); if (cancel) cancel.onclick = () => api.cancel();
+}
+function wire() {
+  document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
+  wireCreate();
+  document.querySelectorAll('[data-verify]').forEach(b => b.onclick = () => doVerify(b.dataset.verify));
+  document.querySelectorAll('[data-restore]').forEach(b => b.onclick = () => doRestore(b.dataset.restore));
+  document.querySelectorAll('[data-delete]').forEach(b => b.onclick = () =>
+    doDelete([b.dataset.delete], 'Delete this snapshot?'));
+  const cmp = $('#cmpBtn');
+  if (cmp) cmp.onclick = async () => {
+    try {
+      const r = await api.compare({ dest: state.settings.dest, a: $('#cmpA').value, b: $('#cmpB').value });
+      const list = (title, items, cls) => `<h3>${title} (${fmtN(items.length)})</h3>
+        ${items.length ? `<ul class="tight">${items.slice(0, 100).map(e =>
+          `<li class="mono ${cls}">${esc(e.rel)}</li>`).join('')}</ul>
+          ${items.length > 100 ? `<p class="muted">…and ${fmtN(items.length - 100)} more.</p>` : ''}`
+          : '<p class="muted">None.</p>'}`;
+      $('#cmpResult').innerHTML =
+        `<p><span class="pill ok">${fmtN(r.unchanged)} unchanged</span></p>` +
+        list('Added', r.added, 'ok') + list('Changed', r.changed.map(c => c.after), '') +
+        list('Removed', r.removed, 'bad');
+    } catch (e) { toast(e.message); }
+  };
+  const prune = $('#pruneBtn');
+  if (prune) prune.onclick = async () => {
+    try {
+      const r = await api.prunePlan({
+        dest: state.settings.dest,
+        keepNewest: Number($('#keepN').value), olderThanDays: Number($('#olderDays').value),
+      });
+      $('#pruneResult').innerHTML = r.candidates.length
+        ? `<p>${fmtN(r.candidates.length)} snapshot(s) outside the policy:</p>
+           <ul class="tight">${r.candidates.map(s => `<li><strong>${esc(s.label)}</strong>
+             <span class="mono muted">${esc(s.id)}</span> · ${fmtDate(s.createdAt)}</li>`).join('')}</ul>
+           <button class="btn danger" id="pruneExec">Delete these…</button>`
+        : '<p class="ok">Nothing to prune. Every snapshot is inside the policy.</p>';
+      const exec = $('#pruneExec');
+      if (exec) exec.onclick = () => doDelete(r.candidates.map(s => s.id), 'Prune these snapshots?');
+    } catch (e) { toast(e.message); }
+  };
+  const sched = $('#schedBtn');
+  if (sched) sched.onclick = async () => {
+    try {
+      const r = await api.schedule({
+        sources: state.settings.sources, dest: state.settings.dest,
+        label: 'Scheduled snapshot',
+        hour: Number($('#schedHour').value), minute: Number($('#schedMin').value),
+      });
+      $('#schedResult').innerHTML = `
+        <p class="muted">Review, then install yourself. Nothing was installed.</p>
+        <label class="field"><span>cron</span><textarea class="code" readonly id="cronText">${esc(r.cron)}</textarea></label>
+        <button class="btn ghost small" data-copy="cronText">Copy cron snippet</button>
+        <label class="field"><span>systemd user timer</span><textarea class="code" readonly id="systemdText">${esc(r.systemd)}</textarea></label>
+        <button class="btn ghost small" data-copy="systemdText">Copy systemd snippet</button>`;
+      document.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
+        await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).value);
+        toast('Snippet copied. Review it before installing.');
+      });
+    } catch (e) { toast(e.message); }
+  };
+  const gh = $('#githubBtn');
+  if (gh) gh.onclick = () => api.openGithub();
+}
+function render() {
+  const views = {
+    overview: viewOverview, create: viewCreate, snapshots: viewSnapshots,
+    compare: viewCompare, prune: viewPrune,
+    guide: () => `<div class="card guide">${window.SF_GUIDE}</div>`,
+    support: viewSupport,
+  };
+  $('#content').innerHTML = views[state.view]();
+  wire();
+}
+$('#menuBtn').onclick = () => { $('#drawer').classList.add('open'); $('#scrim').hidden = false; };
+$('#scrim').onclick = () => { $('#drawer').classList.remove('open'); $('#scrim').hidden = true; };
+$('#backBtn').onclick = () => { const prev = state.history.pop(); if (prev) go(prev, false); };
+$('#refreshBtn').onclick = async () => { await loadSnapshots(); render(); toast('Refreshed.'); };
+$('#reduceMotion').onchange = e => document.body.classList.toggle('reduced-motion', e.target.checked);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { $('#modalRoot').innerHTML = ''; $('#drawer').classList.remove('open'); $('#scrim').hidden = true; }
+});
+(async () => {
+  try {
+    const s = await api.state();
+    state.settings = s.settings;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      $('#reduceMotion').checked = true; document.body.classList.add('reduced-motion');
+    }
+    await loadSnapshots();
+  } catch (e) { toast(e.message); }
+  go('overview', false);
+})();
