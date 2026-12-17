@@ -1,3 +1,26 @@
+# SnapshotForge 1.0.1
+
+Back-law release by A.R.J. Native Linux desktop application: AppImage and
+.deb (x64), unsigned; verify downloads against SHA256SUMS.
+
+- Closing the window now asks Stay / Exit first, with stronger wording when
+  unsaved changes or a running operation would be lost.
+- Internal Back/navigation is immediate unless unsaved data or a running
+  operation is at stake, then it asks with clear Keep/Discard options.
+- A confirmed exit runs cleanup and waits for helper processes to end, so
+  no zombie or orphaned processes remain. Saved data and settings are
+  preserved.
+- Similar-bugs audit fixes: the hash helper runs in its own process
+  group with an idle timeout and group kill; inline styles blocked by
+  the strict CSP moved to stylesheet classes; destination/restore paths
+  are canonicalized so symlink or `..` escapes into system folders are
+  refused, and a symlinked snapshots folder cannot redirect delete;
+  settings are written atomically.
+
+- Permanent-test audit: delete-execute now runs under the same job claim as create/verify/restore.
+
+---
+
 # SnapshotForge 1.0.0
 
 File-level snapshots of your folders for Ubuntu and Linux, by A.R.J.

@@ -72,5 +72,21 @@ Proprietary A.R.J license; see [LICENSE](LICENSE). A.R.J is the owner and
 sole credit. Verified bug reporters may opt in to contributor credit; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-SnapshotForge 1.0.0 is free and fully usable. A Pro and sponsor path is
+SnapshotForge 1.0.1 is free and fully usable. A Pro and sponsor path is
 planned but not active; there is no checkout in this release.
+
+## Version 1.0.1 — closing and unsaved changes
+
+Closing the SnapshotForge window always asks **Stay** or **Exit** first, so the
+app never closes by accident from its main screen. The question is
+stronger when there are unsaved changes or work is running, and choosing
+Stay leaves everything untouched. Internal Back/navigation is immediate
+unless unsaved data or a running operation would be lost. Leaving the Create snapshot form with unsaved destination, label, or notes asks whether to discard them or keep editing. If a snapshot job is running, exiting cancels it and removes the partial snapshot before closing.
+After you confirm Exit, SnapshotForge stops its own helper processes and waits
+for cleanup, so no zombie or orphaned processes are left behind. Saved
+data and settings are preserved.
+
+Download SnapshotForge 1.0.1 (AppImage or .deb, Linux x86_64, unsigned) from
+the official releases page:
+https://github.com/ARJ-CODEX/snapshotforge/releases — verify your download
+against the published `SHA256SUMS` before installing.

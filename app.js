@@ -30,7 +30,7 @@ function modal(html) {
 function confirmModal(title, bodyHtml, confirmText, danger = false) {
   return new Promise(resolve => {
     const close = modal(`<h2>${esc(title)}</h2>${bodyHtml}
-      <div class="row" style="margin-top:18px;justify-content:flex-end">
+      <div class="row row-end-spaced">
       <button class="btn ghost" id="mCancel">Close</button>
       <button class="btn ${danger ? 'danger' : ''}" id="mOk">${esc(confirmText)}</button></div>`);
     $('#mCancel').onclick = () => { close(); resolve(false); };
@@ -62,7 +62,28 @@ function renderNav() {
      <span class="dot"></span>${label}</button>`).join('');
   document.querySelectorAll('.nav-item').forEach(b => b.onclick = () => go(b.dataset.view));
 }
-function go(view, push = true) {
+let createDraft = null;
+function createFormDirty() {
+  const dest = document.getElementById('destInput');
+  const label = document.getElementById('labelInput');
+  const notes = document.getElementById('notesInput');
+  if (dest && label && notes) {
+    return dest.value.trim() !== (state.settings.dest || '') ||
+      label.value !== (state.settings.label || '') || notes.value.trim() !== '';
+  }
+  return !!createDraft && (createDraft.dest.trim() !== (state.settings.dest || '') ||
+    createDraft.label !== (state.settings.label || '') || createDraft.notes.trim() !== '');
+}
+async function go(view, push = true) {
+  if (view !== state.view && state.view === 'create' && createFormDirty()) {
+    const ok = await backLawConfirm({
+      title: 'Discard unsaved snapshot changes?',
+      body: 'The Create snapshot form has unsaved changes (destination, label, or notes). Discard them and leave, or keep editing?',
+      keepLabel: 'Keep editing', discardLabel: 'Discard changes',
+    });
+    if (!ok) return false;
+    createDraft = null; state.preview = null;
+  }
   if (push && state.view !== view) state.history.push(state.view);
   state.view = view;
   const meta = VIEWS.find(v => v[0] === view);
@@ -72,6 +93,7 @@ function go(view, push = true) {
   $('#drawer').classList.remove('open'); $('#scrim').hidden = true;
   renderNav();
   render();
+  return true;
 }
 async function loadSnapshots() {
   if (!state.settings.dest) { state.snapshots = []; state.storage = null; return; }
@@ -119,17 +141,17 @@ function viewCreate() {
   return `${honesty}<div class="card">
     <h2>Source folders</h2>
     <div id="srcList">${state.settings.sources.map((s, i) =>
-      `<div class="row" style="margin:6px 0"><span class="mono" style="flex:1">${esc(s)}</span>
+      `<div class="row row-tight"><span class="mono flex-1">${esc(s)}</span>
        <button class="btn ghost small" data-remove-src="${i}">Remove</button></div>`).join('')
       || '<p class="muted">No source folders yet.</p>'}</div>
     <div class="row"><button class="btn ghost" id="addSrc">Add source folder…</button></div>
     <label class="field"><span>Destination folder (snapshots live here; use a different disk if possible)</span>
-      <input type="text" id="destInput" value="${esc(state.settings.dest)}" placeholder="/media/backup/snapshotforge"></label>
+      <input type="text" id="destInput" value="${esc(createDraft ? createDraft.dest : state.settings.dest)}" placeholder="/media/backup/snapshotforge"></label>
     <div class="row"><button class="btn ghost" id="pickDest">Choose destination…</button></div>
     <label class="field"><span>Label</span>
-      <input type="text" id="labelInput" maxlength="120" value="${esc(state.settings.label || '')}" placeholder="Before upgrade"></label>
+      <input type="text" id="labelInput" maxlength="120" value="${esc(createDraft ? createDraft.label : (state.settings.label || ''))}" placeholder="Before upgrade"></label>
     <label class="field"><span>Notes (optional)</span>
-      <textarea id="notesInput" maxlength="2000" placeholder="What changed, why this snapshot matters…"></textarea></label>
+      <textarea id="notesInput" maxlength="2000" placeholder="What changed, why this snapshot matters…">${esc(createDraft ? createDraft.notes : '')}</textarea></label>
     <div class="row">
       <button class="btn" id="previewBtn" ${state.busy ? 'disabled' : ''}>Dry-run preview</button>
       <button class="btn danger" id="cancelBtn" ${state.busy ? '' : 'disabled'}>Cancel</button>
@@ -140,7 +162,7 @@ function viewCreate() {
 }
 function previewHtml(p) {
   const t = p.totals;
-  return `<h3 style="margin-top:22px">Preview — nothing written yet</h3>
+  return `<h3 class="preview-title">Preview — nothing written yet</h3>
   <div class="table-wrap"><table><tbody>
     <tr><th>Files</th><td>${fmtN(t.files)} (${fmtBytes(t.bytes)})</td>
         <th>Folders / symlinks</th><td>${fmtN(t.dirs)} / ${fmtN(t.symlinks)}</td></tr>
@@ -192,7 +214,7 @@ function viewCompare() {
     <label class="field"><span>Older snapshot</span><select id="cmpA">${opts(a)}</select></label>
     <label class="field"><span>Newer snapshot</span><select id="cmpB">${opts(b)}</select></label>
     <button class="btn" id="cmpBtn">Compare</button>
-    <div id="cmpResult" style="margin-top:16px"></div>`}</div>`;
+    <div id="cmpResult" class="spaced-top"></div>`}</div>`;
 }
 function viewPrune() {
   return `<div class="card"><h2>Prune old snapshots</h2>
@@ -203,16 +225,16 @@ function viewPrune() {
     <label class="field"><span>Also prune older than days (0 = off)</span>
       <input type="number" id="olderDays" min="0" max="36500" value="0"></label>
     <button class="btn" id="pruneBtn">Preview prune</button>
-    <div id="pruneResult" style="margin-top:16px"></div></div>
-  <div class="card" style="margin-top:16px"><h2>Schedule hint</h2>
+    <div id="pruneResult" class="spaced-top"></div></div>
+  <div class="card spaced-top"><h2>Schedule hint</h2>
     <p>SnapshotForge generates schedule text for your review. It never
     installs a cron job or systemd timer silently.</p>
     <div class="row">
-      <label class="field" style="flex:1"><span>Hour (0–23)</span><input type="number" id="schedHour" min="0" max="23" value="2"></label>
-      <label class="field" style="flex:1"><span>Minute (0–59)</span><input type="number" id="schedMin" min="0" max="59" value="30"></label>
+      <label class="field flex-1"><span>Hour (0–23)</span><input type="number" id="schedHour" min="0" max="23" value="2"></label>
+      <label class="field flex-1"><span>Minute (0–59)</span><input type="number" id="schedMin" min="0" max="59" value="30"></label>
     </div>
     <button class="btn" id="schedBtn">Generate snippets</button>
-    <div id="schedResult" style="margin-top:16px"></div></div>`;
+    <div id="schedResult" class="spaced-top"></div></div>`;
 }
 function viewSupport() {
   return `<div class="grid">
@@ -222,12 +244,12 @@ function viewSupport() {
       There is no account and no checkout.</p></div>
     <div class="card"><h2>Pro &amp; sponsor — planned</h2>
       <p>A Pro tier and sponsor path are planned for a future release.
-      Nothing is for sale in 1.0.0, no wallet or payment details are shown,
+      Nothing is for sale in 1.0.1, no wallet or payment details are shown,
       and no feature is locked behind a placeholder.</p>
       <button class="btn ghost" id="githubBtn">Project on GitHub</button>
       <p class="mono muted">https://github.com/ARJ-CODEX/snapshotforge</p></div>
     <div class="card"><h2>About</h2>
-      <p>SnapshotForge 1.0.0 · FORGE brand · Owner and sole credit: A.R.J.<br>
+      <p>SnapshotForge 1.0.1 · FORGE brand · Owner and sole credit: A.R.J.<br>
       Proprietary A.R.J license. Unsigned Linux builds; verify SHA256SUMS
       from the release before installing.</p></div></div>`;
 }
@@ -276,7 +298,8 @@ async function doCreate() {
   setBusy(true, 'Creating snapshot…');
   try {
     const r = await api.create({ token: p.token });
-    state.preview = null;
+    state.preview = null; createDraft = null;
+    const notesEl = $('#notesInput'); if (notesEl) notesEl.value = '';
     await loadSnapshots();
     toast(`Snapshot ${r.id} created: ${fmtBytes(r.totals.copiedBytes)} copied, ${fmtBytes(r.totals.linkedBytes)} hardlinked.`);
     go('snapshots');
@@ -334,6 +357,15 @@ async function doDelete(ids, title) {
 }
 
 function wireCreate() {
+  for (const id of ['destInput', 'labelInput', 'notesInput']) {
+    const input = document.getElementById(id);
+    if (input) input.addEventListener('input', () => {
+      createDraft = {
+        dest: $('#destInput').value, label: $('#labelInput').value,
+        notes: $('#notesInput').value,
+      };
+    });
+  }
   const add = $('#addSrc');
   if (add) add.onclick = async () => {
     const folder = await api.pickFolder('Choose a source folder');
@@ -349,7 +381,11 @@ function wireCreate() {
   const pick = $('#pickDest');
   if (pick) pick.onclick = async () => {
     const folder = await api.pickFolder('Choose destination folder');
-    if (folder) { state.settings.dest = folder; state.preview = null; await saveSettings(); render(); }
+    if (folder) {
+      state.settings.dest = folder; state.preview = null;
+      if (createDraft) createDraft.dest = folder;
+      await saveSettings(); render();
+    }
   };
   const prev = $('#previewBtn'); if (prev) prev.onclick = doPreview;
   const create = $('#createBtn'); if (create) create.onclick = doCreate;
@@ -429,8 +465,22 @@ function render() {
 }
 $('#menuBtn').onclick = () => { $('#drawer').classList.add('open'); $('#scrim').hidden = false; };
 $('#scrim').onclick = () => { $('#drawer').classList.remove('open'); $('#scrim').hidden = true; };
-$('#backBtn').onclick = () => { const prev = state.history.pop(); if (prev) go(prev, false); };
-$('#refreshBtn').onclick = async () => { await loadSnapshots(); render(); toast('Refreshed.'); };
+$('#backBtn').onclick = async () => {
+  const prev = state.history[state.history.length - 1];
+  if (prev && await go(prev, false)) state.history.pop();
+};
+$('#refreshBtn').onclick = async () => {
+  if (state.view === 'create' && createFormDirty()) {
+    const ok = await backLawConfirm({
+      title: 'Discard unsaved snapshot changes?',
+      body: 'Refreshing will discard the unsaved destination, label, or notes in the Create snapshot form.',
+      keepLabel: 'Keep editing', discardLabel: 'Discard and refresh',
+    });
+    if (!ok) return;
+    createDraft = null; state.preview = null;
+  }
+  await loadSnapshots(); render(); toast('Refreshed.');
+};
 $('#reduceMotion').onchange = e => document.body.classList.toggle('reduced-motion', e.target.checked);
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { $('#modalRoot').innerHTML = ''; $('#drawer').classList.remove('open'); $('#scrim').hidden = true; }
@@ -446,3 +496,87 @@ document.addEventListener('keydown', e => {
   } catch (e) { toast(e.message); }
   go('overview', false);
 })();
+
+/* ---------- Back law (2026-12-17) ----------
+   Internal Back/navigation is immediate unless unsaved changes or a running
+   operation would be lost; then a clear Keep/Discard (or Stay/Cancel)
+   choice is shown. The renderer also reports dirty/running state to the
+   main process, which asks Stay / Exit before the window closes. */
+function backLawConfirm({ title, body, keepLabel = 'Keep editing', discardLabel = 'Discard' }) {
+  return new Promise(resolve => {
+    const overlay = document.createElement('div');
+    overlay.setAttribute('role', 'alertdialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', title);
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;' +
+      'align-items:center;justify-content:center;padding:18px;box-sizing:border-box;' +
+      'background:rgba(0,0,0,.72)';
+    const card = document.createElement('div');
+    card.style.cssText = 'box-sizing:border-box;width:min(440px,92vw);max-height:88vh;overflow:auto;' +
+      'background:linear-gradient(160deg,#1c1a17,#0a0a0c 55%);color:#f5efe2;' +
+      'border:1px solid #e8b33c;border-radius:16px;padding:22px;' +
+      'box-shadow:0 18px 50px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.14);' +
+      'font:15px/1.5 system-ui,sans-serif';
+    const h = document.createElement('h2');
+    h.textContent = title;
+    h.style.cssText = 'margin:0 0 10px;font-size:19px;color:#ffd977;overflow-wrap:anywhere';
+    const p = document.createElement('p');
+    p.textContent = body;
+    p.style.cssText = 'margin:0 0 18px;color:#e8e0cd;overflow-wrap:anywhere';
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap';
+    const keep = document.createElement('button');
+    keep.type = 'button'; keep.textContent = keepLabel;
+    keep.style.cssText = 'min-height:44px;padding:10px 18px;border-radius:10px;cursor:pointer;' +
+      'background:transparent;color:#ffd977;border:1px solid #e8b33c;font:inherit;font-weight:600';
+    const discard = document.createElement('button');
+    discard.type = 'button'; discard.textContent = discardLabel;
+    discard.style.cssText = 'min-height:44px;padding:10px 18px;border-radius:10px;cursor:pointer;' +
+      'background:linear-gradient(160deg,#ff4d55,#b3001b);color:#fff;border:1px solid #ff8a90;' +
+      'font:inherit;font-weight:700;box-shadow:inset 0 1px 0 rgba(255,255,255,.35)';
+    const done = value => {
+      document.removeEventListener('keydown', onKey, true);
+      overlay.remove();
+      resolve(value);
+    };
+    const onKey = e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    keep.addEventListener('click', () => done(false));
+    discard.addEventListener('click', () => done(true));
+    overlay.addEventListener('click', e => { if (e.target === overlay) done(false); });
+    row.append(keep, discard);
+    card.append(h, p, row);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+    keep.focus();
+  });
+}
+let __backLawLastState = '';
+function backLawReport(bridge, dirty, running, detail) {
+  const state = { dirty: !!dirty, running: !!running, detail: detail || '' };
+  const key = JSON.stringify(state);
+  if (key === __backLawLastState) return;
+  __backLawLastState = key;
+  try {
+    if (bridge && typeof bridge.reportExitState === 'function') bridge.reportExitState(state);
+  } catch { /* main process also tracks running work itself */ }
+}
+function backLawWatch(bridge, check) {
+  const tick = () => {
+    try {
+      const r = check() || {};
+      backLawReport(bridge, r.dirty, r.running, r.detail);
+    } catch { /* a transient DOM state must never break the app */ }
+  };
+  tick();
+  setInterval(tick, 600);
+}
+
+backLawWatch(window.snapshotForge, () => ({
+  dirty: createFormDirty(),
+  running: !!state.busy,
+  detail: state.busy ? 'A snapshot job is running.'
+    : createFormDirty() ? 'The Create snapshot form has unsaved changes.' : '',
+}));

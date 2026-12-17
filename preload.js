@@ -1,6 +1,7 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('snapshotForge', {
+  reportExitState: state => { ipcRenderer.invoke('back-law:state', state).catch(() => {}); },
   state: () => ipcRenderer.invoke('sf:state'),
   pickFolder: title => ipcRenderer.invoke('sf:pick-folder', { title }),
   saveSettings: settings => ipcRenderer.invoke('sf:save-settings', settings),

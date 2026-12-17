@@ -68,3 +68,64 @@ recorded so later apps do not repeat them.
   every link candidate would defeat the incremental speed benefit.
   Mitigation: verify snapshots regularly and before relying on them, as
   the guide states. Recorded here so the trade-off stays explicit.
+
+## Back law (2026-12-17)
+
+- **Lesson:** SnapshotForge closed its window with no Stay/Exit question, so a stray
+  close could discard unsaved work or stop a running operation silently, and
+  child-process cleanup on quit was fire-and-forget.
+- **Fix:** the main process intercepts window `close` (`back-law.js`),
+  asks Stay / Exit (stronger wording when the renderer reports unsaved
+  changes or running work, or the main process knows work is running), and
+  after a confirmed Exit runs cleanup and awaits it (SIGTERM, bounded wait,
+  then SIGKILL for survivors) so no zombie/orphaned processes remain.
+  Internal Back/navigation is immediate unless unsaved data or a running
+  operation would be lost. Smoke/simulation runs bypass the prompt.
+- **Reuse:** keep the renderer dirty/running report honest whenever a new
+  editor or long operation is added, and cover the guard with
+  `tests/back-law.test.mjs`.
+
+## Similar-bugs audit (2026-12-17, GameBoostForge patterns)
+
+- **Spawn hang / orphaned grandchildren (present, fixed):** the Rust hash
+  helper had no timeout, settled only on `close`, and cancel killed only
+  the direct child. Fix: detached process group, group kill on
+  cancel/idle-timeout, settle on `exit` after a drain grace, JS-hash
+  fallback keeps results correct. Regression test uses a fake helper whose
+  grandchild holds the pipes.
+- **CSP inline styles (present, fixed):** nine `style="..."` attributes in
+  `app.js` were silently refused by `style-src 'self'`. Moved to stylesheet
+  classes; the progress-bar width stays CSSOM (`bar.style.width`), which
+  CSP allows — verified by computed style in Electron. CSP not weakened.
+- **Path guard (present, fixed):** lexical checks let `..`/symlink
+  components reach `/proc`, `/sys`, `/dev`, and a symlinked `snapshots`
+  folder redirected verify/restore/delete outside the destination. Fix:
+  canonicalize via deepest-existing-ancestor `realpath`, re-check overlap
+  and pseudo-filesystem roots, and require the snapshots/snapshot folders
+  to really live inside the destination (checked again at restore
+  execute time). Settings are now written atomically.
+- **Absent / not applicable:** pending-record overwrite (`.partial-<unique
+  id>` is created with `recursive: false` and published by atomic rename;
+  a crashed partial is never overwritten by a new snapshot),
+  auto-restore timer (none; schedule snippets are text for review),
+  read-back sampling (verify hashes every present file, copy/restore
+  verify every file's SHA-256).
+
+## Visual overflow audit (2026-12-17)
+
+- Hostile-seed Electron audit (`tools/ui-overflow.js` +
+  `tools/ui-overflow-stub-preload.js`): every view at 800x600, 1024x768,
+  1280x800, each also at 22px root font, with long unbroken paths/labels
+  and huge counts. Found: the filesystem `.pill` used `white-space:nowrap`,
+  so a long filesystem type widened its card past the frame at every size.
+  Fix: pills cap at `max-width:100%` and `overflow-wrap:anywhere`;
+  `.stat` also wraps anywhere. Lesson: nowrap is only safe for text whose
+  length the app itself controls — never for system-supplied values.
+  Re-audit: all 47 checks pass.
+
+## Permanent-test audit (2026-12-17, group C)
+
+- **Delete bypassed the job claim:** create/verify/restore held the
+  main-process `withJob` claim, but delete-execute did not, so a delete
+  could run mid-verify/restore of the same snapshot. Fix: delete now
+  goes through `withJob` (claim before token consumption).

@@ -108,4 +108,6 @@ were protected. Restore to an empty folder to get every file.</li>
 <h2>Support and Pro</h2>
 <p>SnapshotForge is free and fully usable. A Pro and sponsor path is planned
 but not active in this release; there is no checkout and nothing to pay.
-Owner: A.R.J. Project: https://github.com/ARJ-CODEX/snapshotforge</p>`;
+Owner: A.R.J. Project: https://github.com/ARJ-CODEX/snapshotforge</p><h2>Closing the app and unsaved changes</h2>
+<p>Closing the SnapshotForge window always asks Stay or Exit first, so the app never closes by accident from its main screen. The question is stronger when there are unsaved changes or work is running, and choosing Stay leaves everything untouched. Leaving the Create snapshot form with unsaved destination, label, or notes asks whether to discard them or keep editing. If a snapshot job is running, exiting cancels it and removes the partial snapshot before closing; no snapshot is published. After you confirm Exit, SnapshotForge stops its own helper processes and waits for cleanup, so no zombie or orphaned processes are left behind. Your saved data and settings are preserved.</p>
+`;

@@ -46,7 +46,7 @@ h1{margin:0;font-size:clamp(24px,3.4vw,34px);line-height:1.15;overflow-wrap:anyw
   border-radius:var(--radius);padding:18px;box-shadow:var(--shadow);min-width:0;overflow-wrap:anywhere}
 .card h2,.card h3{margin:0 0 8px;font-size:19px}
 .card p{color:var(--muted);margin:6px 0}
-.stat{font-size:32px;font-weight:700;color:var(--gold2);line-height:1.1}
+.stat{font-size:32px;font-weight:700;color:var(--gold2);line-height:1.1;overflow-wrap:anywhere}
 .stat small{font-size:15px;color:var(--muted);font-weight:500}
 .banner{border:1px solid rgba(224,26,36,.55);background:linear-gradient(90deg,rgba(224,26,36,.16),rgba(232,178,44,.08));
   border-radius:var(--radius);padding:16px 18px;margin-bottom:16px;overflow-wrap:anywhere}
@@ -75,8 +75,10 @@ table{width:100%;border-collapse:collapse;font-size:15px}
 th,td{padding:10px 8px;border-bottom:1px solid #2b2417;text-align:left;vertical-align:top;overflow-wrap:anywhere}
 th{color:var(--gold2);font-weight:650}
 .table-wrap{overflow-x:auto;max-width:100%}
+/* Overflow audit 2026-12-17: a pill must wrap, never widen its card. */
 .pill{display:inline-block;padding:2px 10px;border-radius:999px;border:1px solid var(--line);
-  background:rgba(232,178,44,.12);color:var(--gold2);font-size:13px;white-space:nowrap}
+  background:rgba(232,178,44,.12);color:var(--gold2);font-size:13px;max-width:100%;
+  overflow-wrap:anywhere}
 .pill.red{background:rgba(224,26,36,.16);color:#ffb3a7;border-color:rgba(224,26,36,.5)}
 .pill.ok{background:rgba(127,201,107,.14);color:#b7e3a6;border-color:rgba(127,201,107,.45)}
 .empty{padding:34px 18px;text-align:center;color:var(--muted)}
@@ -117,3 +119,11 @@ body.reduced-motion *,body.reduced-motion *::before,body.reduced-motion *::after
 .switch-row input:checked,.check input:checked{background:var(--red);border-color:var(--red2)}
 .switch-row input:checked::after,.check input:checked::after{content:"";position:absolute;
   left:5px;top:1px;width:6px;height:11px;border:solid #ffd65c;border-width:0 3px 3px 0;transform:rotate(42deg)}
+
+/* CSP-safe layout helpers (style-src 'self' blocks style attributes;
+   the progress bar width is set through CSSOM, which CSP allows) */
+.row-end-spaced{margin-top:18px;justify-content:flex-end}
+.row-tight{margin:6px 0}
+.flex-1{flex:1}
+.preview-title{margin-top:22px}
+.spaced-top{margin-top:16px}

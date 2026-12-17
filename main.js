@@ -43,6 +43,7 @@ if (process.argv.includes('--create-snapshot')) {
 
 function startApp() {
   const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+  const { installBackLaw, killChildrenAndWait, waitUntil } = require('./back-law');
   const plans = new Map(); // token -> {kind, data, expires}
   let win = null;
   let activeJob = null; // {signal:{cancelled}}
@@ -68,8 +69,15 @@ function startApp() {
       dest: typeof s.dest === 'string' ? s.dest.slice(0, 4096) : '',
       label: typeof s.label === 'string' ? s.label.slice(0, 120) : '',
     };
-    await fsp.mkdir(path.dirname(settingsPath()), { recursive: true });
-    await fsp.writeFile(settingsPath(), JSON.stringify(clean, null, 1), 'utf8');
+    const dir = path.dirname(settingsPath());
+    await fsp.mkdir(dir, { recursive: true });
+    /* Atomic publish so a crash cannot truncate settings and make the
+       next session silently reset them. */
+    const tmp = path.join(dir, `settings.json.tmp-${crypto.randomBytes(6).toString('hex')}`);
+    const handle = await fsp.open(tmp, 'wx');
+    try { await handle.writeFile(JSON.stringify(clean, null, 1), 'utf8'); await handle.sync(); }
+    finally { await handle.close(); }
+    await fsp.rename(tmp, settingsPath());
     return clean;
   }
   function makePlan(kind, data) {
@@ -109,7 +117,7 @@ function startApp() {
     return rest;
   };
 
-  handle('sf:state', async () => ({ settings: await loadSettings(), version: '1.0.0' }));
+  handle('sf:state', async () => ({ settings: await loadSettings(), version: '1.0.1' }));
   handle('sf:save-settings', s => saveSettings(s));
   handle('sf:pick-folder', async ({ title }) => {
     const r = await dialog.showOpenDialog(win, {
@@ -161,8 +169,8 @@ function startApp() {
     })));
   handle('sf:compare', async ({ dest, a, b }) => {
     if (!core.isValidSnapshotId(a) || !core.isValidSnapshotId(b)) throw new Error('Invalid snapshot id.');
-    const ma = await engine.readManifest(path.join(String(dest), 'snapshots', a));
-    const mb = await engine.readManifest(path.join(String(dest), 'snapshots', b));
+    const ma = await engine.readManifest(await engine.guardedSnapDir(String(dest), a));
+    const mb = await engine.readManifest(await engine.guardedSnapDir(String(dest), b));
     const r = core.compareManifests(ma, mb);
     const slim = e => ({ rel: e.rel, src: e.src, size: e.size || 0, type: e.type });
     return {
@@ -192,10 +200,13 @@ function startApp() {
       })),
     };
   });
-  handle('sf:delete-execute', async ({ token }) => {
+  // Delete is a mutating job like create/restore: it must hold the same
+  // main-process claim, or it could delete a snapshot mid-verify/restore.
+  // withJob claims before takePlan runs, so a refused delete keeps its plan.
+  handle('sf:delete-execute', ({ token }) => withJob(async () => {
     const { dest, ids } = takePlan(token, 'delete');
     return { results: await engine.deleteSnapshots(dest, ids) };
-  });
+  }));
   handle('sf:prune-plan', async ({ dest, keepNewest, olderThanDays }) => {
     const all = await engine.listSnapshots(String(dest));
     const candidates = core.pruneCandidates(all, {
@@ -220,6 +231,23 @@ function startApp() {
     return { ok: true };
   });
 
+  /* Back law (2026-12-17): closing the window asks Stay / Exit first,
+     with stronger wording while work is running; a confirmed exit runs
+     cleanup and waits for it, leaving no zombie processes. */
+  let backLawBusy = 0;
+  function backLawTrack(fn) {
+    backLawBusy++;
+    return Promise.resolve().then(fn).finally(() => { backLawBusy--; });
+  }
+  const backLaw = installBackLaw({
+    app, dialog, ipcMain, appName: 'SnapshotForge',
+    runningDetail: 'A snapshot job is running. Exiting will cancel it and remove the partial snapshot before closing; no snapshot will be published.',
+    getRunning: () => !!activeJob,
+    cleanup: async () => {
+      if (activeJob) activeJob.signal.cancelled = true;
+      await waitUntil(() => !activeJob, 20000);
+    },
+  });
   function createWindow() {
     win = new BrowserWindow({
       width: 1180, height: 800, minWidth: 360, minHeight: 540,
@@ -232,6 +260,7 @@ function startApp() {
     });
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', e => e.preventDefault());
+    backLaw.guard(win);
     win.loadFile(path.join(__dirname, 'index.html'));
     if (process.argv.includes('--smoke')) runSmoke().catch(e => {
       console.error('SMOKE-FAIL ' + e.message); app.quit();

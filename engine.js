@@ -20,38 +20,74 @@ async function hashFile(file, signal) {
   return hash.digest('hex');
 }
 /* Batch hash with the optional Rust helper; null means "use JS fallback". */
-function hashBatchRust(bin, files, signal) {
+function killTree(child, signal = 'SIGKILL') {
+  if (!child) return;
+  if (child.pid != null) {
+    try { process.kill(-child.pid, signal); return; } catch { /* group gone */ }
+  }
+  try { child.kill(signal); } catch { /* already gone */ }
+}
+function hashBatchRust(bin, files, signal, { idleTimeoutMs = 60000 } = {}) {
   return new Promise(resolve => {
     if (!bin || !files.length) return resolve(null);
     let child;
-    try { child = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] }); }
-    catch { return resolve(null); }
-    let out = '', done = false;
-    const timer = setInterval(() => {
-      if (signal && signal.cancelled) { try { child.kill('SIGKILL'); } catch {} }
-    }, 100);
-    const finish = value => { if (!done) { done = true; clearInterval(timer); resolve(value); } };
-    child.stdout.on('data', d => { out += d; });
-    child.on('error', () => finish(null));
-    child.on('close', code => {
-      if (signal && signal.cancelled) return finish(null);
-      if (code !== 0) return finish(null);
-      const map = new Map();
-      for (const line of out.split('\n').filter(Boolean)) {
-        try {
-          const row = JSON.parse(line);
-          if (row.path && /^[0-9a-f]{64}$/.test(row.hash || '')) map.set(row.path, row.hash);
-          else if (row.path && row.error) map.set(row.path, null);
-        } catch { return finish(null); }
+    try {
+      child = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    } catch { return resolve(null); }
+    let out = '', done = false, idleTimer = null, graceTimer = null;
+    const finish = value => {
+      if (done) return; done = true;
+      clearInterval(timer); clearTimeout(idleTimer); clearTimeout(graceTimer);
+      try { child.stdout.destroy(); } catch {}
+      try { child.stderr.destroy(); } catch {}
+      resolve(value);
+    };
+    const armIdle = () => {
+      clearTimeout(idleTimer);
+      if (idleTimeoutMs > 0) {
+        idleTimer = setTimeout(() => { killTree(child); finish(null); }, idleTimeoutMs);
       }
-      finish(map.size === files.length ? map : null);
+    };
+    armIdle();
+    const timer = setInterval(() => {
+      if (signal && signal.cancelled) { killTree(child); finish(null); }
+    }, 100);
+    child.stdout.on('data', d => { out += d; armIdle(); });
+    child.stderr.on('data', () => armIdle());
+    child.on('error', () => finish(null));
+    /* Settle on 'exit' after a short drain grace: a grandchild holding
+       the pipes must not hang hashing forever, and the whole group is
+       killed so no orphan remains. Falling back to JS hashing (null)
+       keeps the result correct. */
+    child.on('exit', code => {
+      graceTimer = setTimeout(() => {
+        killTree(child);
+        if ((signal && signal.cancelled) || code !== 0) return finish(null);
+        finish(parseHashOutput(out, files));
+      }, 400);
+    });
+    child.on('close', code => {
+      if ((signal && signal.cancelled) || code !== 0) return finish(null);
+      finish(parseHashOutput(out, files));
     });
     child.stdin.on('error', () => {});
     child.stdin.end(files.join('\u0000'));
   });
 }
-async function hashFiles(files, { rustBin = null, signal = null, onProgress = null } = {}) {
-  const rust = await hashBatchRust(rustBin, files, signal);
+function parseHashOutput(out, files) {
+  const map = new Map();
+  for (const line of out.split('\n').filter(Boolean)) {
+    try {
+      const row = JSON.parse(line);
+      if (row.path && /^[0-9a-f]{64}$/.test(row.hash || '')) map.set(row.path, row.hash);
+      else if (row.path && row.error) map.set(row.path, null);
+      else return null;
+    } catch { return null; }
+  }
+  return map.size === files.length ? map : null;
+}
+async function hashFiles(files, { rustBin = null, signal = null, onProgress = null, idleTimeoutMs } = {}) {
+  const rust = await hashBatchRust(rustBin, files, signal, { idleTimeoutMs });
   checkCancel(signal);
   if (rust) {
     for (const [p, h] of rust) if (!h) throw new Error(`Cannot read file for hashing: ${p}`);
@@ -115,6 +151,29 @@ async function scanSource(root, srcIndex, signal) {
   return { entries, skipped };
 }
 
+const PSEUDO_ROOTS = ['/proc', '/sys', '/dev'];
+function isPseudoPath(p) {
+  const r = path.resolve(String(p || ''));
+  return PSEUDO_ROOTS.some(root => r === root || r.startsWith(root + path.sep));
+}
+/* Canonical form of a path that may not exist yet: realpath the deepest
+   existing ancestor, then re-append the remaining segments. This is what
+   defeats '..' and symlink components that a lexical check cannot see. */
+async function canonicalPath(p) {
+  let cur = path.resolve(String(p));
+  const rest = [];
+  for (;;) {
+    try {
+      const real = await fsp.realpath(cur);
+      return rest.length ? path.join(real, ...rest.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(String(p));
+      rest.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
 function validatePaths(sources, dest) {
   if (!Array.isArray(sources) || !sources.length) throw new Error('Choose at least one source folder.');
   if (sources.length > 32) throw new Error('At most 32 source folders per snapshot.');
@@ -137,6 +196,10 @@ function validatePaths(sources, dest) {
   }
   const cleanDest = path.resolve(dest);
   if (cleanDest === path.parse(cleanDest).root) throw new Error('Destination cannot be the filesystem root.');
+  if (isPseudoPath(cleanDest)) throw new Error('Destination cannot be inside /proc, /sys or /dev.');
+  for (const s of cleanSources) {
+    if (isPseudoPath(s)) throw new Error(`Source cannot be inside /proc, /sys or /dev: ${s}`);
+  }
   for (const s of cleanSources) {
     if (core.isInside(s, cleanDest)) throw new Error('Destination must not be inside a source folder.');
     if (core.isInside(cleanDest, s)) throw new Error('A source folder must not be inside the destination.');
@@ -160,8 +223,39 @@ async function readManifest(snapDir) {
   }
   return manifest;
 }
+/* The snapshots folder and each snapshot folder must really live inside
+   the chosen destination: a symlinked 'snapshots' component would
+   otherwise redirect verify/restore/delete outside it. */
+async function guardedSnapshotsDir(dest) {
+  const realDest = await canonicalPath(dest);
+  if (isPseudoPath(realDest)) throw new Error('Destination resolves inside /proc, /sys or /dev.');
+  const dir = path.join(realDest, 'snapshots');
+  const st = await fsp.lstat(dir).catch(() => null);
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('The snapshots folder is a symbolic link or not a folder; refusing to follow it.');
+    }
+    if ((await fsp.realpath(dir)) !== dir) {
+      throw new Error('The snapshots folder resolves outside the destination; refusing to follow it.');
+    }
+  }
+  return { realDest, dir };
+}
+async function guardedSnapDir(dest, id) {
+  if (!core.isValidSnapshotId(id)) throw new Error('Invalid snapshot id.');
+  const { dir } = await guardedSnapshotsDir(dest);
+  const snapDir = path.join(dir, id);
+  const st = await fsp.lstat(snapDir).catch(() => null);
+  if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+    throw new Error('Snapshot folder is a symbolic link or not a folder; refusing to follow it.');
+  }
+  if (st && (await fsp.realpath(snapDir)) !== snapDir) {
+    throw new Error('Snapshot folder resolves outside the destination; refusing to follow it.');
+  }
+  return snapDir;
+}
 async function listSnapshots(dest) {
-  const dir = path.join(dest, 'snapshots');
+  const { dir } = await guardedSnapshotsDir(dest);
   let names = [];
   try { names = await fsp.readdir(dir); } catch { return []; }
   const out = [];
@@ -217,7 +311,28 @@ async function fsInfo(target) {
 /* Dry-run: scan + hash everything, compare with the previous snapshot,
    and report exactly what creation would copy versus hardlink. */
 async function previewSnapshot({ sources, dest, rustBin = null, signal = null, onProgress = null }) {
-  const clean = validatePaths(sources, dest);
+  const lexical = validatePaths(sources, dest);
+  for (const s of lexical.sources) {
+    const st = await fsp.lstat(s).catch(() => null);
+    if (st && st.isSymbolicLink()) {
+      throw new Error(`Source is a symbolic link and will not be followed: ${s}`);
+    }
+  }
+  const clean = {
+    sources: await Promise.all(lexical.sources.map(canonicalPath)),
+    dest: await canonicalPath(lexical.dest),
+  };
+  if (clean.dest === path.parse(clean.dest).root || isPseudoPath(clean.dest)) {
+    throw new Error('Destination resolves to a system location SnapshotForge will not write to.');
+  }
+  for (const s of clean.sources) {
+    if (isPseudoPath(s)) throw new Error(`Source resolves inside /proc, /sys or /dev: ${s}`);
+    if (core.isInside(s, clean.dest)) throw new Error('Destination must not be inside a source folder.');
+    if (core.isInside(clean.dest, s)) throw new Error('A source folder must not be inside the destination.');
+  }
+  if (new Set(clean.sources).size !== clean.sources.length) {
+    throw new Error('Source folders resolve to the same folder through symbolic links.');
+  }
   const allEntries = [];
   const skipped = [];
   for (let i = 0; i < clean.sources.length; i++) {
@@ -307,6 +422,7 @@ async function createSnapshot(preview, { label, notes, signal = null, onProgress
   const partialDir = path.join(dest, `.partial-${id}`);
   const finalDir = path.join(snapshotsDir, id);
   await fsp.mkdir(snapshotsDir, { recursive: true });
+  await guardedSnapshotsDir(dest);
   const destStat = await fsp.lstat(dest);
   if (destStat.isSymbolicLink()) throw new Error('Destination is a symbolic link; refusing to write through it.');
   try { await fsp.access(dest, fs.constants.W_OK); }
@@ -403,8 +519,7 @@ async function createSnapshot(preview, { label, notes, signal = null, onProgress
 }
 
 async function verifySnapshot(dest, id, { rustBin = null, signal = null, onProgress = null } = {}) {
-  if (!core.isValidSnapshotId(id)) throw new Error('Invalid snapshot id.');
-  const snapDir = path.join(dest, 'snapshots', id);
+  const snapDir = await guardedSnapDir(dest, id);
   const manifest = await readManifest(snapDir);
   const problems = [];
   const expected = new Set();
@@ -473,12 +588,14 @@ async function restorePreview(dest, id, targetRoot) {
   if (typeof targetRoot !== 'string' || !path.isAbsolute(targetRoot)) {
     throw new Error('Restore location must be an absolute path.');
   }
-  const target = path.resolve(targetRoot);
+  const target = await canonicalPath(targetRoot);
+  const realDest = await canonicalPath(dest);
   if (target === path.parse(target).root) throw new Error('Restore location cannot be the filesystem root.');
-  if (core.isInside(dest, target) || core.isInside(target, dest)) {
+  if (isPseudoPath(target)) throw new Error('Restore location cannot be inside /proc, /sys or /dev.');
+  if (core.isInside(realDest, target) || core.isInside(target, realDest)) {
     throw new Error('Restore location must not overlap the snapshot destination.');
   }
-  const snapDir = path.join(dest, 'snapshots', id);
+  const snapDir = await guardedSnapDir(dest, id);
   const manifest = await readManifest(snapDir);
   let restoreFiles = 0, restoreBytes = 0, conflicts = 0, refusedLinks = 0;
   const conflictSamples = [];
@@ -498,12 +615,22 @@ async function restorePreview(dest, id, targetRoot) {
       } else if (e.type === 'file') { restoreFiles++; restoreBytes += e.size; }
     }
   }
-  return { id, dest, target, manifest, restoreFiles, restoreBytes, conflicts, conflictSamples, refusedLinks };
+  return { id, dest: realDest, target, manifest, restoreFiles, restoreBytes, conflicts, conflictSamples, refusedLinks };
 }
 
 async function restoreExecute(plan, { signal = null, onProgress = null } = {}) {
-  const { dest, id, target, manifest } = plan;
-  const snapDir = path.join(dest, 'snapshots', id);
+  const { dest, id, manifest } = plan;
+  /* Re-check at execute time: links may have been swapped since preview. */
+  const target = await canonicalPath(plan.target);
+  if (isPseudoPath(target) || target === path.parse(target).root) {
+    throw new Error('Restore location resolves to a system location; refusing to write there.');
+  }
+  const snapDir = await guardedSnapDir(dest, id);
+  for (const e of manifest.entries) {
+    if (e.rel !== '.' && !core.isSafeRelPath(e.rel)) {
+      throw new Error(`Unsafe path in manifest: ${e.rel}`);
+    }
+  }
   let restored = 0, restoredBytes = 0, skippedExisting = 0, refusedLinks = 0;
   const dirs = manifest.entries.filter(e => e.type === 'dir')
     .sort((a, b) => a.rel.split('/').length - b.rel.split('/').length);
@@ -563,8 +690,9 @@ async function deleteSnapshots(dest, ids) {
   const results = [];
   for (const id of ids) {
     if (!core.isValidSnapshotId(id)) { results.push({ id, ok: false, error: 'Invalid id' }); continue; }
-    const snapDir = path.join(dest, 'snapshots', id);
+    let snapDir;
     try {
+      snapDir = await guardedSnapDir(dest, id);
       const st = await fsp.lstat(snapDir);
       if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('Refused: not a real snapshot folder');
       await readManifest(snapDir); // only delete folders that are real snapshots
@@ -604,6 +732,7 @@ async function repoUsage(dest) {
 
 module.exports = {
   CancelledError, hashFile, hashFiles, scanSource, validatePaths,
+  canonicalPath, isPseudoPath, guardedSnapDir,
   sourceDirName, readManifest, listSnapshots, previewSnapshot,
   createSnapshot, verifySnapshot, restorePreview, restoreExecute,
   deleteSnapshots, repoUsage, fsInfo, freeBytes,
