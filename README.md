@@ -26,15 +26,6 @@ Project: https://github.com/ARJ-CODEX/snapshotforge
 - Filesystem awareness: detects btrfs, ext4, tmpfs, and others for the
   destination.
 
-## Honest limits
-
-These are **file-level snapshots of user data, not bootable system
-rollback**. SnapshotForge cannot restore an operating system or boot
-loader, including on btrfs, where it still makes file-level copies rather
-than subvolume snapshots. Snapshots are **unencrypted**: anyone who can
-read the destination can read the contents. Keep a copy on a different
-physical disk; snapshots do not survive failure of the disk they live on.
-
 ## Safety design
 
 - Writes go to a `.partial-…` folder and are published by atomic rename.
@@ -72,7 +63,7 @@ Proprietary A.R.J license; see [LICENSE](LICENSE). A.R.J is the owner and
 sole credit. Verified bug reporters may opt in to contributor credit; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-SnapshotForge 1.0.1 is free and fully usable. A Pro and sponsor path is
+SnapshotForge 1.0.2 is free and fully usable. A Pro and sponsor path is
 planned but not active; there is no checkout in this release.
 
 ## Version 1.0.1 — closing and unsaved changes
@@ -86,7 +77,7 @@ After you confirm Exit, SnapshotForge stops its own helper processes and waits
 for cleanup, so no zombie or orphaned processes are left behind. Saved
 data and settings are preserved.
 
-Download SnapshotForge 1.0.1 (AppImage or .deb, Linux x86_64, unsigned) from
+Download SnapshotForge 1.0.2 (AppImage or .deb, Linux x86_64, unsigned) from
 the official releases page:
 https://github.com/ARJ-CODEX/snapshotforge/releases — verify your download
 against the published `SHA256SUMS` before installing.

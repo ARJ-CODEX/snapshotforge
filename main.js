@@ -117,7 +117,7 @@ function startApp() {
     return rest;
   };
 
-  handle('sf:state', async () => ({ settings: await loadSettings(), version: '1.0.1' }));
+  handle('sf:state', async () => ({ settings: await loadSettings(), version: '1.0.2' }));
   handle('sf:save-settings', s => saveSettings(s));
   handle('sf:pick-folder', async ({ title }) => {
     const r = await dialog.showOpenDialog(win, {

@@ -127,3 +127,8 @@ body.reduced-motion *,body.reduced-motion *::before,body.reduced-motion *::after
 .flex-1{flex:1}
 .preview-title{margin-top:22px}
 .spaced-top{margin-top:16px}
+
+/* Scrollability audit 2026-12-18: the fixed-height drawer had no
+   overflow-y, so nav items below the window height were unreachable
+   (no scroller). Let the drawer scroll internally. */
+#drawer{overflow-y:auto}

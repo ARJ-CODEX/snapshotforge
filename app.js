@@ -244,12 +244,12 @@ function viewSupport() {
       There is no account and no checkout.</p></div>
     <div class="card"><h2>Pro &amp; sponsor — planned</h2>
       <p>A Pro tier and sponsor path are planned for a future release.
-      Nothing is for sale in 1.0.1, no wallet or payment details are shown,
+      Nothing is for sale in 1.0.2, no wallet or payment details are shown,
       and no feature is locked behind a placeholder.</p>
       <button class="btn ghost" id="githubBtn">Project on GitHub</button>
       <p class="mono muted">https://github.com/ARJ-CODEX/snapshotforge</p></div>
     <div class="card"><h2>About</h2>
-      <p>SnapshotForge 1.0.1 · FORGE brand · Owner and sole credit: A.R.J.<br>
+      <p>SnapshotForge 1.0.2 · FORGE brand · Owner and sole credit: A.R.J.<br>
       Proprietary A.R.J license. Unsigned Linux builds; verify SHA256SUMS
       from the release before installing.</p></div></div>`;
 }

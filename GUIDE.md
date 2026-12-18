@@ -1,6 +1,6 @@
 # SnapshotForge User Guide
 
-Version 1.0.1. Download: https://github.com/ARJ-CODEX/snapshotforge/releases
+Version 1.0.2. Download: https://github.com/ARJ-CODEX/snapshotforge/releases
 
 By A.R.J. Project: https://github.com/ARJ-CODEX/snapshotforge
 ## What SnapshotForge does
