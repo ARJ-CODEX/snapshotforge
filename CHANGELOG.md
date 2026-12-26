@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.4 — 2026-12-26
+
+- Updated the A.R.J link icons in the menu (GitHub, apps home, and donate), with the apps-home icon showing the complete A/J mark inside its circle.
+- Existing settings and user data are preserved.
+
 ## 1.0.3 — 2026-12-26
 
 - Restore never changes the permissions or timestamps of folders that already exist at the target; only folders created by the restore receive snapshot metadata.

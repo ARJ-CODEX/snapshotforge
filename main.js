@@ -189,7 +189,7 @@ function startApp() {
 
   handle('sf:state', async () => {
     const settings = await loadSettings();
-    return { settings, version: '1.0.3', settingsWarning };
+    return { settings, version: '1.0.4', settingsWarning };
   });
   handle('sf:save-settings', s => saveSettings(s));
   handle('sf:pick-folder', async ({ title }) => {
@@ -349,7 +349,10 @@ function startApp() {
         contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
       },
     });
-    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.setWindowOpenHandler(({ url }) => {
+    if (['https://github.com/ARJ-CODEX', 'https://arj-apps.pages.dev', 'https://arj-donate.pages.dev'].includes(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
     win.webContents.on('will-navigate', e => e.preventDefault());
     win.webContents.on('will-attach-webview', e => e.preventDefault());
     win.webContents.session.setPermissionRequestHandler((_wc, permission, cb) =>

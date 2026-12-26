@@ -38,6 +38,8 @@
       "guide.js",
       "icon-192.png",
       "icon-512.png",
+      "arj-home.webp",
+      "arj-donate.webp",
       "LICENSE",
       "GUIDE.md"
     ],
@@ -93,5 +95,5 @@
     "build:hash": "node tools/build-hash.mjs",
     "predist:linux": "node tools/build-hash.mjs"
   },
-  "version": "1.0.3"
+  "version": "1.0.4"
 }

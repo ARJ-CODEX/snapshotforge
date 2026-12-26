@@ -255,14 +255,11 @@ function viewSupport() {
       <p>Every feature in this release is free: incremental snapshots,
       verification, compare, safe restore, prune, and schedule snippets.
       There is no account and no checkout.</p></div>
-    <div class="card"><h2>Pro &amp; sponsor — planned</h2>
-      <p>A Pro tier and sponsor path are planned for a future release.
-      Nothing is for sale in 1.0.3, no wallet or payment details are shown,
-      and no feature is locked behind a placeholder.</p>
-      <button class="btn ghost" id="githubBtn">Project on GitHub</button>
-      <p class="mono muted">https://github.com/ARJ-CODEX/snapshotforge</p></div>
+    <div class="card"><h2>Pro &amp; sponsor</h2>
+      <p>A Pro tier is planned for a future release. Nothing is for sale in
+      1.0.4 and no feature is locked behind a placeholder. You can support A.R.J voluntarily through the coffee icon in this app, which opens the official donate page. No feature is locked behind a donation.</p></div>
     <div class="card"><h2>About</h2>
-      <p>SnapshotForge 1.0.3 · FORGE brand · Owner and sole credit: A.R.J.<br>
+      <p>SnapshotForge 1.0.4 · FORGE brand · Owner and sole credit: A.R.J.<br>
       Proprietary A.R.J license. Unsigned Linux builds; verify SHA256SUMS
       from the release before installing.</p></div></div>`;
 }
@@ -514,8 +511,6 @@ function wire() {
       });
     } catch (e) { toast(e.message); }
   };
-  const gh = $('#githubBtn');
-  if (gh) gh.onclick = () => api.openGithub();
 }
 function render() {
   const views = {

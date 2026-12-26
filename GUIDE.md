@@ -1,6 +1,6 @@
 # SnapshotForge User Guide
 
-Version 1.0.3. Download: https://github.com/ARJ-CODEX/snapshotforge/releases
+Version 1.0.4. Download: https://github.com/ARJ-CODEX/snapshotforge/releases
 
 By A.R.J. Project: https://github.com/ARJ-CODEX/snapshotforge
 ## What SnapshotForge does
@@ -86,7 +86,7 @@ were protected. Restore to an empty folder to get every file.
 
 ## Support and Pro
 
-SnapshotForge is free and fully usable. A Pro and sponsor path is planned but not active in this release; there is no checkout and nothing to pay. Owner: A.R.J. Project: https://github.com/ARJ-CODEX/snapshotforge
+SnapshotForge is free and fully usable. A Pro tier is planned but not active in this release; there is no Pro checkout and nothing to pay for Pro. You can support A.R.J voluntarily through the coffee icon in the app, which opens the official donate page: https://arj-donate.pages.dev. No feature is locked behind a donation. Owner: A.R.J. Project: https://github.com/ARJ-CODEX/snapshotforge
 
 ## Closing the app and unsaved changes
 

@@ -76,8 +76,11 @@ Proprietary A.R.J license; see [LICENSE](LICENSE). A.R.J is the owner and
 sole credit. Verified bug reporters may opt in to contributor credit; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-SnapshotForge 1.0.3 is free and fully usable. A Pro and sponsor path is
-planned but not active; there is no checkout in this release.
+SnapshotForge 1.0.4 is free and fully usable. A Pro tier is planned but not
+active; there is no Pro checkout in this release. You can support A.R.J
+voluntarily through the coffee icon in the app, which opens the official
+donate page: https://arj-donate.pages.dev. No feature is locked behind a
+donation.
 
 ## Version 1.0.1 — closing and unsaved changes
 
@@ -90,7 +93,7 @@ After you confirm Exit, SnapshotForge stops its own helper processes and waits
 for cleanup, so no zombie or orphaned processes are left behind. Saved
 data and settings are preserved.
 
-Download SnapshotForge 1.0.3 (AppImage or .deb, Linux x86_64, unsigned) from
+Download SnapshotForge 1.0.4 (AppImage or .deb, Linux x86_64, unsigned) from
 the official releases page:
 https://github.com/ARJ-CODEX/snapshotforge/releases — verify your download
 against the published `SHA256SUMS` before installing.
