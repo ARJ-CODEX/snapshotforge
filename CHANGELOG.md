@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.3 — 2026-12-26
+
+- Restore never changes the permissions or timestamps of folders that already exist at the target; only folders created by the restore receive snapshot metadata.
+- Generated cron and systemd schedule snippets now run correctly without a display (headless ozone platform), performing the same preview, checks, and atomic publish, and exiting non-zero on failure.
+- Restore publishing never overwrites an existing file, including on filesystems without hardlinks: the fallback copy uses exclusive creation and refuses if the destination appeared meanwhile.
+- Crafted or corrupt snapshot manifests are rejected, and symlinked snapshot folders are refused for verify, restore, and delete.
+
 ## 1.0.2 — 2026-12-18
 
 - Scrollability fix (2026-12-18 audit): the fixed-height navigation

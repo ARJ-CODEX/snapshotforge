@@ -4,7 +4,6 @@
 // {"path": "...", "error": "..."}. Symlinks are refused, never followed.
 // No shell, no network, no writes.
 use sha2::{Digest, Sha256};
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,6 +17,18 @@ fn hash_file(path: &str) -> Result<String, String> {
     if !meta.is_file() {
         return Err("not a regular file".into());
     }
+    // O_NONBLOCK: a path swapped for a FIFO after the metadata check
+    // must error, not hang the helper (and its idle-timeout fallback).
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0o4000) // O_NONBLOCK on Linux
+            .open(path)
+            .map_err(|e| e.to_string())?
+    };
+    #[cfg(not(unix))]
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 262_144];
@@ -54,7 +65,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let mut input = Vec::new();
-    if io::stdin().read_to_end(&mut input).is_err() {
+    // Bounded stdin: 2,000,000 paths of at most 4096 bytes, plus slack.
+    if io::stdin().take(9_000_000_000).read_to_end(&mut input).is_err()
+        || input.len() >= 9_000_000_000
+    {
         return ExitCode::FAILURE;
     }
     let paths: Vec<String> = input

@@ -21,18 +21,26 @@ function toast(msg) {
   const el = $('#toast'); el.textContent = msg; el.classList.add('show');
   clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 5200);
 }
-function modal(html) {
+let modalDismiss = null;
+function modal(html, onDismiss) {
   $('#modalRoot').innerHTML = `<div class="modal-back"><div class="modal" role="dialog" aria-modal="true">${html}</div></div>`;
-  const close = () => { $('#modalRoot').innerHTML = ''; };
-  $('.modal-back').addEventListener('click', e => { if (e.target.classList.contains('modal-back')) close(); });
+  const close = () => { $('#modalRoot').innerHTML = ''; modalDismiss = null; };
+  modalDismiss = () => { close(); if (onDismiss) onDismiss(); };
+  $('.modal-back').addEventListener('click', e => {
+    if (e.target.classList.contains('modal-back')) modalDismiss();
+  });
   return close;
 }
 function confirmModal(title, bodyHtml, confirmText, danger = false) {
+  if (modalDismiss) return Promise.resolve(false);
   return new Promise(resolve => {
+    // Escape/backdrop must settle the promise as "not confirmed", or the
+    // awaiting action hangs forever with the modal already gone.
     const close = modal(`<h2>${esc(title)}</h2>${bodyHtml}
       <div class="row row-end-spaced">
       <button class="btn ghost" id="mCancel">Close</button>
-      <button class="btn ${danger ? 'danger' : ''}" id="mOk">${esc(confirmText)}</button></div>`);
+      <button class="btn ${danger ? 'danger' : ''}" id="mOk">${esc(confirmText)}</button></div>`,
+      () => resolve(false));
     $('#mCancel').onclick = () => { close(); resolve(false); };
     $('#mOk').onclick = () => {
       const ack = $('#delAck');
@@ -95,9 +103,14 @@ async function go(view, push = true) {
   render();
   return true;
 }
+let loadSeq = 0;
 async function loadSnapshots() {
-  if (!state.settings.dest) { state.snapshots = []; state.storage = null; return; }
-  const r = await api.list(state.settings.dest);
+  const seq = ++loadSeq;
+  const dest = state.settings.dest;
+  if (!dest) { state.snapshots = []; state.storage = null; state.fs = null; return; }
+  const r = await api.list(dest);
+  // A slower earlier request must not overwrite a newer destination.
+  if (seq !== loadSeq || dest !== state.settings.dest) return;
   state.snapshots = r.snapshots; state.storage = r.storage; state.fs = r.fs;
 }
 const honesty = `<div class="banner"><strong>File-level snapshots, not system rollback.</strong>
@@ -176,7 +189,7 @@ function previewHtml(p) {
     ${t.skipped ? `<tr><th>Skipped</th><td colspan="3">${fmtN(t.skipped)} special or unreadable entries (reported, never silently included)</td></tr>` : ''}
   </tbody></table></div>
   <p class="muted">This preview plan expires in five minutes. If files change, creation stops and asks for a fresh preview.</p>
-  <button class="btn" id="createBtn" ${p.enoughSpace === false ? 'disabled' : ''}>Create snapshot</button>`;
+  <button class="btn" id="createBtn" ${p.enoughSpace === false || state.busy ? 'disabled' : ''}>Create snapshot</button>`;
 }
 function snapshotRows() {
   if (!state.snapshots.length) {
@@ -244,24 +257,41 @@ function viewSupport() {
       There is no account and no checkout.</p></div>
     <div class="card"><h2>Pro &amp; sponsor — planned</h2>
       <p>A Pro tier and sponsor path are planned for a future release.
-      Nothing is for sale in 1.0.2, no wallet or payment details are shown,
+      Nothing is for sale in 1.0.3, no wallet or payment details are shown,
       and no feature is locked behind a placeholder.</p>
       <button class="btn ghost" id="githubBtn">Project on GitHub</button>
       <p class="mono muted">https://github.com/ARJ-CODEX/snapshotforge</p></div>
     <div class="card"><h2>About</h2>
-      <p>SnapshotForge 1.0.2 · FORGE brand · Owner and sole credit: A.R.J.<br>
+      <p>SnapshotForge 1.0.3 · FORGE brand · Owner and sole credit: A.R.J.<br>
       Proprietary A.R.J license. Unsigned Linux builds; verify SHA256SUMS
       from the release before installing.</p></div></div>`;
 }
 
-async function saveSettings() { await api.saveSettings(state.settings).catch(() => {}); }
+async function saveSettings(previous) {
+  try {
+    state.settings = await api.saveSettings(state.settings);
+    return true;
+  } catch (e) {
+    if (previous) state.settings = previous;
+    toast(`Settings could not be saved: ${e.message}`);
+    return false;
+  }
+}
+const settingsSnapshot = () => JSON.parse(JSON.stringify(state.settings));
 function setBusy(busy, text) {
   state.busy = busy;
+  document.querySelectorAll('[data-verify],[data-restore],[data-delete]')
+    .forEach(b => { b.disabled = busy; });
   const area = $('#jobArea');
   if (area) area.innerHTML = busy
     ? `<div class="progress"><div id="jobBar"></div></div><p class="muted" id="jobText">${esc(text || 'Working…')}</p>` : '';
   const c = $('#cancelBtn'); if (c) c.disabled = !busy;
   const p = $('#previewBtn'); if (p) p.disabled = busy;
+  // The preview is rendered while busy; its Create button must be
+  // re-enabled when the job ends or creation is impossible.
+  const cb = $('#createBtn');
+  if (cb) cb.disabled = busy ||
+    !!(state.preview && state.preview.enoughSpace === false);
 }
 api.onProgress(({ phase, done, total, rel }) => {
   const bar = $('#jobBar'), text = $('#jobText');
@@ -270,22 +300,25 @@ api.onProgress(({ phase, done, total, rel }) => {
 });
 
 async function doPreview() {
+  if (state.busy) return;
+  const previous = settingsSnapshot();
   state.settings.dest = $('#destInput').value.trim();
   state.settings.label = $('#labelInput').value;
-  await saveSettings();
+  if (!await saveSettings(previous)) { render(); return; }
   setBusy(true, 'Scanning and hashing (dry run, nothing written)…');
   try {
     state.preview = await api.preview({
       sources: state.settings.sources, dest: state.settings.dest,
       label: state.settings.label, notes: $('#notesInput').value,
     });
-    $('#previewArea').innerHTML = previewHtml(state.preview);
-    wireCreate();
+    const area = $('#previewArea');
+    if (area) { area.innerHTML = previewHtml(state.preview); wireCreate(); }
     toast('Preview ready. Nothing was written.');
   } catch (e) { toast(e.message); }
   finally { setBusy(false); }
 }
 async function doCreate() {
+  if (state.busy) return;
   const p = state.preview;
   if (!p) return;
   const ok = await confirmModal('Create this snapshot?',
@@ -301,12 +334,15 @@ async function doCreate() {
     state.preview = null; createDraft = null;
     const notesEl = $('#notesInput'); if (notesEl) notesEl.value = '';
     await loadSnapshots();
-    toast(`Snapshot ${r.id} created: ${fmtBytes(r.totals.copiedBytes)} copied, ${fmtBytes(r.totals.linkedBytes)} hardlinked.`);
+    toast(`Snapshot ${r.id} created: ${fmtBytes(r.totals.copiedBytes)} copied, ${fmtBytes(r.totals.linkedBytes)} hardlinked.` +
+      (r.totals.linkFallbacks ? ` ${fmtN(r.totals.linkFallbacks)} hardlink fallback(s) were copied instead.` : ''));
     go('snapshots');
   } catch (e) { toast(e.message); }
   finally { setBusy(false); }
 }
 async function doVerify(id) {
+  if (state.busy) { toast('Another snapshot job is already running.'); return; }
+  setBusy(true);
   toast('Verifying SHA-256 manifest…');
   try {
     const r = await api.verify({ dest: state.settings.dest, id });
@@ -317,11 +353,14 @@ async function doVerify(id) {
            <ul class="tight">${r.problems.map(p => `<li><span class="mono">${esc(p.rel)}</span> — ${esc(p.problem)}</li>`).join('')}</ul>`,
       'Close', !r.ok);
   } catch (e) { toast(e.message); }
+  finally { setBusy(false); }
 }
 async function doRestore(id) {
+  if (state.busy) { toast('Another snapshot job is already running.'); return; }
+  setBusy(true);
+  try {
   const target = await api.pickFolder('Choose restore location (existing files are never overwritten)');
   if (!target) return;
-  try {
     const plan = await api.restorePlan({ dest: state.settings.dest, id, target });
     const ok = await confirmModal('Restore this snapshot?',
       `<p>Restore <strong>${fmtN(plan.restoreFiles)} files (${fmtBytes(plan.restoreBytes)})</strong>
@@ -335,14 +374,18 @@ async function doRestore(id) {
     const r = await api.restoreExecute({ token: plan.token });
     toast(`Restored ${fmtN(r.restored)} items (${fmtBytes(r.restoredBytes)}); skipped ${fmtN(r.skippedExisting)} existing; refused ${fmtN(r.refusedLinks)} links.`);
   } catch (e) { toast(e.message); }
+  finally { setBusy(false); }
 }
 async function doDelete(ids, title) {
+  if (state.busy) { toast('Another snapshot job is already running.'); return; }
+  setBusy(true);
   try {
     const plan = await api.deletePlan({ dest: state.settings.dest, ids });
     const ok = await confirmModal(title,
       `<p>Permanently delete ${fmtN(plan.snapshots.length)} snapshot(s)?</p>
-       <ul class="tight">${plan.snapshots.map(s => `<li><strong>${esc(s.label)}</strong>
+       <ul class="tight">${plan.snapshots.slice(0, 100).map(s => `<li><strong>${esc(s.label)}</strong>
          <span class="mono muted">${esc(s.id)}</span> · ${fmtDate(s.createdAt)} · ${fmtBytes(s.bytes)}</li>`).join('')}</ul>
+       ${plan.snapshots.length > 100 ? `<p class="muted">…and ${fmtN(plan.snapshots.length - 100)} more.</p>` : ''}
        <p>Hardlinked content shared with other snapshots survives. This cannot be undone.</p>
        <label class="check"><input type="checkbox" id="delAck">
        <span>I understand this deletion is permanent.</span></label>`,
@@ -354,6 +397,7 @@ async function doDelete(ids, title) {
     toast(failed.length ? `Deleted with ${failed.length} failure(s): ${failed[0].error}`
       : `Deleted ${fmtN(r.results.length)} snapshot(s).`);
   } catch (e) { toast(e.message); }
+  finally { setBusy(false); }
 }
 
 function wireCreate() {
@@ -364,27 +408,42 @@ function wireCreate() {
         dest: $('#destInput').value, label: $('#labelInput').value,
         notes: $('#notesInput').value,
       };
+      // Editing after a preview invalidates its plan: creating from it
+      // would silently use the old destination/label/notes.
+      if (state.preview) {
+        state.preview = null;
+        const area = $('#previewArea');
+        if (area) area.innerHTML = '<p class="muted">Form changed — run the dry-run preview again.</p>';
+      }
     });
   }
   const add = $('#addSrc');
   if (add) add.onclick = async () => {
+    if (state.busy) { toast('Wait for the running snapshot job to finish.'); return; }
     const folder = await api.pickFolder('Choose a source folder');
     if (folder && !state.settings.sources.includes(folder)) {
+      const previous = settingsSnapshot();
       state.settings.sources.push(folder); state.preview = null;
-      await saveSettings(); render();
+      await saveSettings(previous); render();
     }
   };
   document.querySelectorAll('[data-remove-src]').forEach(b => b.onclick = async () => {
+    if (state.busy) { toast('Wait for the running snapshot job to finish.'); return; }
+    const previous = settingsSnapshot();
     state.settings.sources.splice(Number(b.dataset.removeSrc), 1);
-    state.preview = null; await saveSettings(); render();
+    state.preview = null; await saveSettings(previous); render();
   });
   const pick = $('#pickDest');
   if (pick) pick.onclick = async () => {
+    if (state.busy) { toast('Wait for the running snapshot job to finish.'); return; }
     const folder = await api.pickFolder('Choose destination folder');
     if (folder) {
+      const previous = settingsSnapshot();
       state.settings.dest = folder; state.preview = null;
       if (createDraft) createDraft.dest = folder;
-      await saveSettings(); render();
+      if (await saveSettings(previous)) await loadSnapshots().catch(e => toast(e.message));
+      else if (createDraft) createDraft.dest = state.settings.dest;
+      render();
     }
   };
   const prev = $('#previewBtn'); if (prev) prev.onclick = doPreview;
@@ -402,15 +461,17 @@ function wire() {
   if (cmp) cmp.onclick = async () => {
     try {
       const r = await api.compare({ dest: state.settings.dest, a: $('#cmpA').value, b: $('#cmpB').value });
-      const list = (title, items, cls) => `<h3>${title} (${fmtN(items.length)})</h3>
+      const counts = r.counts || {};
+      const list = (title, items, cls, total) => `<h3>${title} (${fmtN(total == null ? items.length : total)})</h3>
         ${items.length ? `<ul class="tight">${items.slice(0, 100).map(e =>
           `<li class="mono ${cls}">${esc(e.rel)}</li>`).join('')}</ul>
-          ${items.length > 100 ? `<p class="muted">…and ${fmtN(items.length - 100)} more.</p>` : ''}`
+          ${(total == null ? items.length : total) > 100 ? `<p class="muted">…and ${fmtN((total == null ? items.length : total) - 100)} more.</p>` : ''}`
           : '<p class="muted">None.</p>'}`;
       $('#cmpResult').innerHTML =
         `<p><span class="pill ok">${fmtN(r.unchanged)} unchanged</span></p>` +
-        list('Added', r.added, 'ok') + list('Changed', r.changed.map(c => c.after), '') +
-        list('Removed', r.removed, 'bad');
+        list('Added', r.added, 'ok', counts.added) +
+        list('Changed', r.changed.map(c => c.after), '', counts.changed) +
+        list('Removed', r.removed, 'bad', counts.removed);
     } catch (e) { toast(e.message); }
   };
   const prune = $('#pruneBtn');
@@ -421,9 +482,10 @@ function wire() {
         keepNewest: Number($('#keepN').value), olderThanDays: Number($('#olderDays').value),
       });
       $('#pruneResult').innerHTML = r.candidates.length
-        ? `<p>${fmtN(r.candidates.length)} snapshot(s) outside the policy:</p>
-           <ul class="tight">${r.candidates.map(s => `<li><strong>${esc(s.label)}</strong>
+        ? `<p>${fmtN(r.totalCandidates == null ? r.candidates.length : r.totalCandidates)} snapshot(s) outside the policy${r.totalCandidates > r.candidates.length ? ` (showing the first ${fmtN(r.candidates.length)}; preview again after deleting to continue)` : ''}:</p>
+           <ul class="tight">${r.candidates.slice(0, 100).map(s => `<li><strong>${esc(s.label)}</strong>
              <span class="mono muted">${esc(s.id)}</span> · ${fmtDate(s.createdAt)}</li>`).join('')}</ul>
+           ${r.candidates.length > 100 ? `<p class="muted">…and ${fmtN(r.candidates.length - 100)} more in this batch.</p>` : ''}
            <button class="btn danger" id="pruneExec">Delete these…</button>`
         : '<p class="ok">Nothing to prune. Every snapshot is inside the policy.</p>';
       const exec = $('#pruneExec');
@@ -445,8 +507,10 @@ function wire() {
         <label class="field"><span>systemd user timer</span><textarea class="code" readonly id="systemdText">${esc(r.systemd)}</textarea></label>
         <button class="btn ghost small" data-copy="systemdText">Copy systemd snippet</button>`;
       document.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
-        await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).value);
-        toast('Snippet copied. Review it before installing.');
+        try {
+          await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).value);
+          toast('Snippet copied. Review it before installing.');
+        } catch { toast('Copy failed; select the snippet text and copy it manually.'); }
       });
     } catch (e) { toast(e.message); }
   };
@@ -470,6 +534,7 @@ $('#backBtn').onclick = async () => {
   if (prev && await go(prev, false)) state.history.pop();
 };
 $('#refreshBtn').onclick = async () => {
+  if (state.busy) { toast('Wait for the running snapshot job to finish.'); return; }
   if (state.view === 'create' && createFormDirty()) {
     const ok = await backLawConfirm({
       title: 'Discard unsaved snapshot changes?',
@@ -479,16 +544,21 @@ $('#refreshBtn').onclick = async () => {
     if (!ok) return;
     createDraft = null; state.preview = null;
   }
-  await loadSnapshots(); render(); toast('Refreshed.');
+  try { await loadSnapshots(); render(); toast('Refreshed.'); }
+  catch (e) { toast(e.message); }
 };
 $('#reduceMotion').onchange = e => document.body.classList.toggle('reduced-motion', e.target.checked);
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { $('#modalRoot').innerHTML = ''; $('#drawer').classList.remove('open'); $('#scrim').hidden = true; }
+  if (e.key === 'Escape') {
+    if (modalDismiss) modalDismiss();
+    $('#drawer').classList.remove('open'); $('#scrim').hidden = true;
+  }
 });
 (async () => {
   try {
     const s = await api.state();
     state.settings = s.settings;
+    if (s.settingsWarning) toast(s.settingsWarning);
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       $('#reduceMotion').checked = true; document.body.classList.add('reduced-motion');
     }

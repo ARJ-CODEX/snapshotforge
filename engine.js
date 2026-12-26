@@ -13,9 +13,21 @@ const core = require('./core');
 class CancelledError extends Error { constructor() { super('Cancelled by user'); this.code = 'CANCELLED'; } }
 function checkCancel(signal) { if (signal && signal.cancelled) throw new CancelledError(); }
 
+async function openRegularFile(file) {
+  // O_NONBLOCK so a path swapped for a FIFO after lstat cannot hang
+  // hashing/copying (and cancellation) forever on open/read.
+  const handle = await fsp.open(file,
+    fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) throw new Error(`Not a regular file: ${file}`);
+  } catch (e) { await handle.close().catch(() => {}); throw e; }
+  return handle;
+}
 async function hashFile(file, signal) {
   const hash = crypto.createHash('sha256');
-  const stream = fs.createReadStream(file, { highWaterMark: 1024 * 1024 });
+  const handle = await openRegularFile(file);
+  const stream = handle.createReadStream({ highWaterMark: 1024 * 1024 });
   for await (const chunk of stream) { checkCancel(signal); hash.update(chunk); }
   return hash.digest('hex');
 }
@@ -52,7 +64,12 @@ function hashBatchRust(bin, files, signal, { idleTimeoutMs = 60000 } = {}) {
     const timer = setInterval(() => {
       if (signal && signal.cancelled) { killTree(child); finish(null); }
     }, 100);
-    child.stdout.on('data', d => { out += d; armIdle(); });
+    child.stdout.on('data', d => {
+      out += d; armIdle();
+      // A hostile/broken helper must not grow memory without bound;
+      // falling back to JS hashing keeps the result correct.
+      if (out.length > 64 * 1024 * 1024) { killTree(child); finish(null); }
+    });
     child.stderr.on('data', () => armIdle());
     child.on('error', () => finish(null));
     /* Settle on 'exit' after a short drain grace: a grandchild holding
@@ -120,12 +137,21 @@ async function scanSource(root, srcIndex, signal) {
   entries.push({ src: srcIndex, rel: '.', type: 'dir', mode: rootStat.mode & 0o7777, mtimeMs: rootStat.mtimeMs });
   const stack = ['.'];
   while (stack.length) {
+    if (entries.length + skipped.length > 2000000) {
+      throw new Error('Source has more than 2,000,000 entries; split it into smaller source folders.');
+    }
     checkCancel(signal);
     const relDir = stack.pop();
     const absDir = relDir === '.' ? root : path.join(root, relDir);
     let names;
     try { names = await fsp.readdir(absDir); }
-    catch (e) { throw new Error(`Cannot read folder ${absDir}: ${e.message}`); }
+    catch (e) {
+      if (relDir === '.') throw new Error(`Cannot read folder ${absDir}: ${e.message}`);
+      // An unreadable subfolder is reported in the preview skipped
+      // count instead of aborting the whole snapshot.
+      skipped.push({ rel: relDir, reason: `Cannot read folder: ${e.message}` });
+      continue;
+    }
     names.sort((a, b) => a.localeCompare(b, 'en-US'));
     for (const name of names) {
       const rel = relDir === '.' ? name : `${relDir}/${name}`;
@@ -178,7 +204,7 @@ function validatePaths(sources, dest) {
   if (!Array.isArray(sources) || !sources.length) throw new Error('Choose at least one source folder.');
   if (sources.length > 32) throw new Error('At most 32 source folders per snapshot.');
   const cleanSources = sources.map(s => {
-    if (typeof s !== 'string' || !path.isAbsolute(s) || s.includes('\u0000')) {
+    if (typeof s !== 'string' || !path.isAbsolute(s) || s.length > 4096 || s.includes('\u0000')) {
       throw new Error(`Source must be an absolute path: ${s}`);
     }
     return path.resolve(s);
@@ -191,7 +217,7 @@ function validatePaths(sources, dest) {
       }
     }
   }
-  if (typeof dest !== 'string' || !path.isAbsolute(dest) || dest.includes('\u0000')) {
+  if (typeof dest !== 'string' || !path.isAbsolute(dest) || dest.length > 4096 || dest.includes('\u0000')) {
     throw new Error('Destination must be an absolute path.');
   }
   const cleanDest = path.resolve(dest);
@@ -215,19 +241,121 @@ function snapshotDataPath(snapDir, manifest, entry) {
     entry.rel === '.' ? '' : entry.rel);
 }
 async function readManifest(snapDir) {
-  const text = await fsp.readFile(path.join(snapDir, 'manifest.json'), 'utf8');
-  const manifest = JSON.parse(text);
+  const manifestPath = path.join(snapDir, 'manifest.json');
+  const st = await fsp.lstat(manifestPath);
+  if (st.isSymbolicLink() || !st.isFile() || st.size > 512 * 1024 * 1024) {
+    throw new Error('Invalid snapshot manifest');
+  }
+  const manifest = JSON.parse(await fsp.readFile(manifestPath, 'utf8'));
+  // A crafted/corrupt manifest must be refused here, not crash verify or
+  // restore later (out-of-range src, unsafe rel, setuid mode, huge lists).
   if (!manifest || manifest.version !== 1 || !core.isValidSnapshotId(manifest.id) ||
-      !Array.isArray(manifest.entries) || !Array.isArray(manifest.sources)) {
+      !Array.isArray(manifest.entries) || manifest.entries.length > 2000000 ||
+      !Array.isArray(manifest.sources) || !manifest.sources.length ||
+      manifest.sources.length > 32 ||
+      !manifest.sources.every(x => typeof x === 'string' && path.isAbsolute(x) &&
+        x.length <= 4096 && !x.includes('\u0000')) ||
+      typeof manifest.label !== 'string' || manifest.label.length > 1000 ||
+      (manifest.notes != null && (typeof manifest.notes !== 'string' ||
+        manifest.notes.length > 10000)) ||
+      !manifest.totals || typeof manifest.totals !== 'object') {
+    throw new Error('Invalid snapshot manifest');
+  }
+  for (const key of ['files', 'dirs', 'symlinks', 'bytes', 'copiedBytes', 'linkedBytes']) {
+    if (!Number.isFinite(manifest.totals[key]) || manifest.totals[key] < 0) {
+      throw new Error('Invalid snapshot manifest');
+    }
+  }
+  if (typeof manifest.createdAt !== 'string' ||
+      Number.isNaN(new Date(manifest.createdAt).getTime()) ||
+      (manifest.previousId != null && !core.isValidSnapshotId(manifest.previousId)) ||
+      (manifest.fsType != null && (typeof manifest.fsType !== 'string' ||
+        manifest.fsType.length > 64)) ||
+      (manifest.unencrypted != null && typeof manifest.unencrypted !== 'boolean')) {
+    throw new Error('Invalid snapshot manifest');
+  }
+  for (const e of manifest.entries) {
+    if (!e || !Number.isInteger(e.src) || e.src < 0 ||
+        e.src >= manifest.sources.length ||
+        typeof e.rel !== 'string' || e.rel.length > 4096 ||
+        (e.rel !== '.' && (!core.isSafeRelPath(e.rel) ||
+          path.posix.normalize(e.rel) !== e.rel)) ||
+        !['file', 'dir', 'symlink'].includes(e.type) ||
+        !Number.isInteger(e.mode) || e.mode < 0 || e.mode > 0o7777 ||
+        !Number.isFinite(e.mtimeMs) ||
+        (e.type === 'file' && (!Number.isInteger(e.size) || e.size < 0 ||
+          !/^[0-9a-f]{64}$/.test(e.sha256 || ''))) ||
+        (e.type === 'symlink' && (typeof e.linkTarget !== 'string' ||
+          !e.linkTarget || e.linkTarget.length > 4096 ||
+          e.linkTarget.includes('\u0000')))) {
+      throw new Error('Invalid snapshot manifest');
+    }
+  }
+  /* Structural invariants a real scan always produces. Without them a
+     crafted manifest could omit root/parent dirs (restore then writes
+     through a planted base symlink), duplicate entries, or lie in the
+     totals the UI and prune screens trust. */
+  const seen = new Set();
+  const dirKeys = new Set();
+  let files = 0, dirs = 0, symlinks = 0, bytes = 0;
+  for (const e of manifest.entries) {
+    const key = core.entryKey(e);
+    if (seen.has(key)) throw new Error('Invalid snapshot manifest');
+    seen.add(key);
+    if (e.type === 'dir') { dirs++; dirKeys.add(key); }
+    else if (e.type === 'file') { files++; bytes += e.size; }
+    else symlinks++;
+  }
+  for (let i = 0; i < manifest.sources.length; i++) {
+    if (!dirKeys.has(`${i}:.`)) throw new Error('Invalid snapshot manifest');
+  }
+  for (const e of manifest.entries) {
+    if (e.rel === '.') {
+      if (e.type !== 'dir') throw new Error('Invalid snapshot manifest');
+      continue;
+    }
+    const parent = e.rel.includes('/') ? e.rel.slice(0, e.rel.lastIndexOf('/')) : '.';
+    if (!dirKeys.has(`${e.src}:${parent}`)) throw new Error('Invalid snapshot manifest');
+  }
+  const t = manifest.totals;
+  if (t.files !== files || t.dirs !== dirs || t.symlinks !== symlinks ||
+      t.bytes !== bytes || t.copiedBytes + t.linkedBytes !== bytes ||
+      (t.copiedFiles != null && t.linkedFiles != null &&
+        t.copiedFiles + t.linkedFiles !== files)) {
     throw new Error('Invalid snapshot manifest');
   }
   return manifest;
+}
+/* The data/ tree itself must be a real folder inside the snapshot: a
+   symlinked data/ would make verify hash, and restore copy, files
+   outside the snapshot while reporting integrity OK. */
+async function guardedDataRoot(snapDir) {
+  const dataRoot = path.join(snapDir, 'data');
+  const st = await fsp.lstat(dataRoot).catch(() => null);
+  if (!st || st.isSymbolicLink() || !st.isDirectory() ||
+      (await fsp.realpath(dataRoot)) !== dataRoot) {
+    throw new Error('Snapshot data folder is a symbolic link or missing; refusing to follow it.');
+  }
+  return dataRoot;
+}
+async function assertInsideDataRoot(dataRoot, file) {
+  const real = await fsp.realpath(file);
+  if (!core.isInside(dataRoot, real)) {
+    throw new Error(`Snapshot entry escapes the snapshot folder: ${file}`);
+  }
+  return real;
 }
 /* The snapshots folder and each snapshot folder must really live inside
    the chosen destination: a symlinked 'snapshots' component would
    otherwise redirect verify/restore/delete outside it. */
 async function guardedSnapshotsDir(dest) {
+  if (typeof dest !== 'string' || !path.isAbsolute(dest) || dest.includes('\u0000')) {
+    throw new Error('Destination must be an absolute path.');
+  }
   const realDest = await canonicalPath(dest);
+  if (realDest === path.parse(realDest).root) {
+    throw new Error('Destination cannot be the filesystem root.');
+  }
   if (isPseudoPath(realDest)) throw new Error('Destination resolves inside /proc, /sys or /dev.');
   const dir = path.join(realDest, 'snapshots');
   const st = await fsp.lstat(dir).catch(() => null);
@@ -267,6 +395,8 @@ async function listSnapshots(dest) {
       if (st.isSymbolicLink() || !st.isDirectory()) continue;
       const manifest = await readManifest(snapDir);
       if (manifest.id !== name) continue;
+      const dataStat = await fsp.lstat(path.join(snapDir, 'data')).catch(() => null);
+      if (!dataStat || dataStat.isSymbolicLink() || !dataStat.isDirectory()) continue;
       out.push({ ...manifest, dir: snapDir });
     } catch { /* incomplete or foreign folder: not listed as a snapshot */ }
   }
@@ -333,12 +463,23 @@ async function previewSnapshot({ sources, dest, rustBin = null, signal = null, o
   if (new Set(clean.sources).size !== clean.sources.length) {
     throw new Error('Source folders resolve to the same folder through symbolic links.');
   }
+  for (let i = 0; i < clean.sources.length; i++) {
+    for (let j = 0; j < clean.sources.length; j++) {
+      if (i !== j && core.isInside(clean.sources[i], clean.sources[j])) {
+        throw new Error('Source folders must not contain one another.');
+      }
+    }
+  }
   const allEntries = [];
   const skipped = [];
   for (let i = 0; i < clean.sources.length; i++) {
     const r = await scanSource(clean.sources[i], i, signal);
     allEntries.push(...r.entries);
     skipped.push(...r.skipped.map(s => ({ ...s, src: i })));
+  }
+  if (allEntries.length > 2000000 ||
+      allEntries.some(e => e.rel.length > 4096)) {
+    throw new Error('Source tree is too large or too deeply nested for one snapshot (2,000,000 entries, 4096-character paths). Split it into smaller source folders.');
   }
   const files = allEntries.filter(e => e.type === 'file');
   const absFiles = files.map(e => path.join(clean.sources[e.src], e.rel));
@@ -350,7 +491,8 @@ async function previewSnapshot({ sources, dest, rustBin = null, signal = null, o
   let copiedBytes = 0, linkedBytes = 0, copiedFiles = 0, linkedFiles = 0;
   for (const e of files) {
     const old = prevMap.get(core.entryKey(e));
-    if (old && old.sha256 === e.sha256 && old.size === e.size) {
+    if (old && old.sha256 === e.sha256 && old.size === e.size &&
+        old.mode === e.mode && old.mtimeMs === e.mtimeMs) {
       e.action = 'link'; linkedBytes += e.size; linkedFiles++;
     } else {
       e.action = 'copy'; copiedBytes += e.size; copiedFiles++;
@@ -369,7 +511,8 @@ async function previewSnapshot({ sources, dest, rustBin = null, signal = null, o
     sources: clean.sources, dest: clean.dest, entries: allEntries, skipped,
     totals, previousId: prev ? prev.id : null, previousDir: prev ? prev.dir : null,
     hashEngine: engine, freeBytes: free,
-    enoughSpace: free === null ? null : free >= copiedBytes + 16 * 1024 * 1024,
+    enoughSpace: free === null ? null
+      : free >= copiedBytes + 16 * 1024 * 1024 + allEntries.length * 256,
     destExists: fs.existsSync(clean.dest),
     fs: await fsInfo(clean.dest),
   };
@@ -377,7 +520,8 @@ async function previewSnapshot({ sources, dest, rustBin = null, signal = null, o
 
 async function copyVerified(srcFile, dstFile, expectedHash, signal) {
   const hash = crypto.createHash('sha256');
-  const input = fs.createReadStream(srcFile, { highWaterMark: 1024 * 1024 });
+  const inHandle = await openRegularFile(srcFile);
+  const input = inHandle.createReadStream({ highWaterMark: 1024 * 1024 });
   const output = fs.createWriteStream(dstFile, { flags: 'wx' });
   // A write error (for example ENOSPC mid-copy) must surface as a normal
   // rejection, never as an unhandled stream 'error' crash.
@@ -408,6 +552,43 @@ async function copyVerified(srcFile, dstFile, expectedHash, signal) {
   if (hash.digest('hex') !== expectedHash) {
     throw new Error(`File changed while it was being snapshotted: ${srcFile}. Run the preview again.`);
   }
+  const handle = await fsp.open(dstFile, 'r+');
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+/* Restore copy that never leaves a partial file at the final path: copy
+   to a temp name in the same folder, verify, then hardlink-publish
+   (link fails if the destination appeared meanwhile, so an existing
+   file is still never overwritten). Any failure removes the temp. */
+async function copyVerifiedAtomic(srcFile, dstFile, expectedHash, signal) {
+  const tmp = path.join(path.dirname(dstFile),
+    `.sf-restore-${crypto.randomBytes(6).toString('hex')}.tmp`);
+  try {
+    await copyVerified(srcFile, tmp, expectedHash, signal);
+    try { await fsp.link(tmp, dstFile); }
+    catch (e) {
+      if (e.code === 'EEXIST') return false;
+      if (e.code !== 'EPERM' && e.code !== 'EXDEV' && e.code !== 'ENOTSUP') throw e;
+      /* No-hardlink filesystem (FAT/exFAT, some network mounts): never
+         rename() over the destination — a file created between a check
+         and the rename would be silently overwritten. Copy again with
+         exclusive create ('wx' inside copyVerified): if the destination
+         appeared meanwhile the open fails EEXIST and nothing is touched.
+         On failure the partial file is ours alone (exclusively created),
+         so removing it cannot delete anyone else's file. */
+      if (await fsp.lstat(dstFile).catch(() => null)) return false;
+      try {
+        await copyVerified(srcFile, dstFile, expectedHash, signal);
+      } catch (e2) {
+        if (e2.code === 'EEXIST') return false;
+        await fsp.rm(dstFile, { force: true }).catch(() => {});
+        throw e2;
+      }
+      return true;
+    }
+    return true;
+  } finally {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+  }
 }
 
 async function createSnapshot(preview, { label, notes, signal = null, onProgress = null } = {}) {
@@ -421,6 +602,31 @@ async function createSnapshot(preview, { label, notes, signal = null, onProgress
   const snapshotsDir = path.join(dest, 'snapshots');
   const partialDir = path.join(dest, `.partial-${id}`);
   const finalDir = path.join(snapshotsDir, id);
+  // Re-validate at execute time and guard BEFORE any mkdir: creating
+  // snapshots/ first would write through a swapped-in symlink before
+  // the guard could refuse it.
+  validatePaths(sources, dest);
+  if ((await canonicalPath(dest)) !== dest) {
+    throw new Error('Destination changed since the preview. Run the preview again.');
+  }
+  for (const s of sources) {
+    const st = await fsp.lstat(s).catch(() => null);
+    if (!st || st.isSymbolicLink() || !st.isDirectory() ||
+        (await canonicalPath(s)) !== s) {
+      throw new Error(`Source changed since the preview: ${s}. Run the preview again.`);
+    }
+  }
+  const freeNow = await freeBytes(dest);
+  if (freeNow !== null &&
+      freeNow < preview.totals.copiedBytes + 16 * 1024 * 1024 + entries.length * 256) {
+    throw new Error('Not enough free space at the destination any more. ' +
+      'Free space or prune old snapshots, then run the preview again. Nothing was written.');
+  }
+  const destStat0 = await fsp.lstat(dest).catch(() => null);
+  if (destStat0 && (destStat0.isSymbolicLink() || !destStat0.isDirectory())) {
+    throw new Error('Destination is a symbolic link or not a folder; refusing to write through it.');
+  }
+  await guardedSnapshotsDir(dest);
   await fsp.mkdir(snapshotsDir, { recursive: true });
   await guardedSnapshotsDir(dest);
   const destStat = await fsp.lstat(dest);
@@ -461,6 +667,8 @@ async function createSnapshot(preview, { label, notes, signal = null, onProgress
           const prevFile = snapshotDataPath(preview.previousDir, prevManifest, e);
           try {
             const pst = await fsp.lstat(prevFile);
+            const prevData = await guardedDataRoot(preview.previousDir);
+            await assertInsideDataRoot(prevData, prevFile);
             if (pst.isFile() && !pst.isSymbolicLink() && pst.size === e.size) {
               await fsp.link(prevFile, target);
               linked = true;
@@ -474,10 +682,15 @@ async function createSnapshot(preview, { label, notes, signal = null, onProgress
         else {
           await copyVerified(srcFile, target, e.sha256, signal);
           copiedBytes += e.size; copiedFiles++;
+          // Only a copied file gets metadata applied: chmod/utimes on a
+          // hardlink would mutate the previous snapshot's shared inode.
+          // Setuid/setgid bits are never preserved.
+          /* Stored copy keeps owner-read so verify can always read it;
+             the manifest keeps the true mode and restore applies that. */
+          await fsp.chmod(target, (e.mode & ~0o6000) | 0o400).catch(() => {});
+          const when = new Date(e.mtimeMs);
+          await fsp.utimes(target, when, when).catch(() => {});
         }
-        await fsp.chmod(target, e.mode).catch(() => {});
-        const when = new Date(e.mtimeMs);
-        await fsp.utimes(target, when, when).catch(() => {});
         doneFiles++;
         if (onProgress) onProgress(doneFiles, totalFiles, e.rel);
       }
@@ -486,7 +699,9 @@ async function createSnapshot(preview, { label, notes, signal = null, onProgress
     for (const e of [...dirs].reverse()) {
       const target = path.join(partialDir, 'data', sourceDirName(e.src, sources[e.src]),
         e.rel === '.' ? '' : e.rel);
-      await fsp.chmod(target, e.mode).catch(() => {});
+      /* Stored folders keep owner rwx so verify/restore/delete can
+         always traverse and remove them; restore applies true mode. */
+      await fsp.chmod(target, (e.mode & ~0o6000) | 0o700).catch(() => {});
       const when = new Date(e.mtimeMs);
       await fsp.utimes(target, when, when).catch(() => {});
     }
@@ -509,7 +724,12 @@ async function createSnapshot(preview, { label, notes, signal = null, onProgress
     await fsp.rename(partialDir, finalDir); // atomic publish on the same filesystem
     return { ...manifest, dir: finalDir };
   } catch (e) {
-    await fsp.rm(partialDir, { recursive: true, force: true }).catch(() => {});
+    const cleaned = await fsp.rm(partialDir, { recursive: true, force: true })
+      .then(() => true).catch(() => false);
+    if (!cleaned) {
+      throw new Error(`${e.message} (Also, the partial folder ${partialDir} ` +
+        'could not be removed; delete it manually. No snapshot was published.)');
+    }
     if (e && e.code === 'ENOSPC') {
       throw new Error('The destination disk filled up during the snapshot. ' +
         'The partial snapshot was removed; no snapshot was published.');
@@ -521,6 +741,8 @@ async function createSnapshot(preview, { label, notes, signal = null, onProgress
 async function verifySnapshot(dest, id, { rustBin = null, signal = null, onProgress = null } = {}) {
   const snapDir = await guardedSnapDir(dest, id);
   const manifest = await readManifest(snapDir);
+  if (manifest.id !== id) throw new Error('Snapshot manifest id does not match its folder.');
+  const dataRoot = await guardedDataRoot(snapDir);
   const problems = [];
   const expected = new Set();
   const files = manifest.entries.filter(e => e.type === 'file');
@@ -538,7 +760,9 @@ async function verifySnapshot(dest, id, { rustBin = null, signal = null, onProgr
     if (e.type === 'file') {
       if (!st.isFile() || st.isSymbolicLink()) problems.push({ rel: e.rel, problem: 'Replaced by a non-file' });
       else if (st.size !== e.size) problems.push({ rel: e.rel, problem: 'Size changed' });
-      else present.push({ entry: e, target });
+      else if (!core.isInside(dataRoot, await fsp.realpath(target).catch(() => ''))) {
+        problems.push({ rel: e.rel, problem: 'Escapes the snapshot folder through a symbolic link' });
+      } else present.push({ entry: e, target });
     } else if (e.type === 'symlink') {
       if (!st.isSymbolicLink()) problems.push({ rel: e.rel, problem: 'Symlink replaced' });
       else if ((await fsp.readlink(target)) !== e.linkTarget) {
@@ -548,14 +772,29 @@ async function verifySnapshot(dest, id, { rustBin = null, signal = null, onProgr
       problems.push({ rel: e.rel, problem: 'Directory replaced' });
     }
   }
-  const { hashes, engine } = await hashFiles(present.map(p => p.target), { rustBin, signal, onProgress });
+  let hashes = new Map(), engine = 'JavaScript fallback';
+  try {
+    ({ hashes, engine } = await hashFiles(present.map(p => p.target),
+      { rustBin, signal, onProgress }));
+  } catch (e) {
+    if (e && e.code === 'CANCELLED') throw e;
+    // One unreadable/vanished file is an integrity problem to report,
+    // not a reason to abort the whole verification.
+    for (const p of present) {
+      try { hashes.set(p.target, await hashFile(p.target, signal)); }
+      catch (err) {
+        if (err && err.code === 'CANCELLED') throw err;
+        problems.push({ rel: p.entry.rel, problem: `Unreadable: ${err.message}` });
+      }
+    }
+  }
   for (const p of present) {
-    if (hashes.get(p.target) !== p.entry.sha256) {
+    const got = hashes.get(p.target);
+    if (got && got !== p.entry.sha256) {
       problems.push({ rel: p.entry.rel, problem: 'Content changed (SHA-256 mismatch)' });
     }
   }
   // Extra files inside data/ that the manifest does not know about.
-  const dataRoot = path.join(snapDir, 'data');
   const stack = [dataRoot];
   let extra = 0;
   while (stack.length) {
@@ -567,7 +806,12 @@ async function verifySnapshot(dest, id, { rustBin = null, signal = null, onProgr
       const st = await fsp.lstat(full).catch(() => null);
       if (!st) continue;
       if (st.isDirectory() && !st.isSymbolicLink()) {
-        if (!expected.has(path.resolve(full))) { /* container dirs are expected below */ }
+        if (!expected.has(path.resolve(full))) {
+          extra++;
+          if (problems.length < 200) {
+            problems.push({ rel: path.relative(dataRoot, full), problem: 'Unexpected extra folder' });
+          }
+        }
         stack.push(full);
       } else if (!expected.has(path.resolve(full))) {
         extra++;
@@ -577,9 +821,10 @@ async function verifySnapshot(dest, id, { rustBin = null, signal = null, onProgr
       }
     }
   }
+  const nonExtra = problems.filter(p => !p.problem.startsWith('Unexpected extra')).length;
   return {
-    id, ok: problems.length === 0, problems: problems.slice(0, 200),
-    problemCount: problems.length, checkedFiles: files.length, hashEngine: engine,
+    id, ok: problems.length === 0 && extra === 0, problems: problems.slice(0, 200),
+    problemCount: nonExtra + extra, checkedFiles: files.length, hashEngine: engine,
   };
 }
 
@@ -597,19 +842,39 @@ async function restorePreview(dest, id, targetRoot) {
   }
   const snapDir = await guardedSnapDir(dest, id);
   const manifest = await readManifest(snapDir);
+  if (manifest.id !== id) throw new Error('Snapshot manifest id does not match its folder.');
+  await guardedDataRoot(snapDir);
   let restoreFiles = 0, restoreBytes = 0, conflicts = 0, refusedLinks = 0;
   const conflictSamples = [];
-  for (const e of manifest.entries) {
-    if (e.rel === '.') continue;
+  const blocked = [];
+  const isBlocked = (src, rel) => blocked.some(b => b.src === src &&
+    (b.rel === '.' || rel === b.rel || rel.startsWith(b.rel + '/')));
+  // Dirs first so blocked subtrees are known before counting files.
+  const ordered = [...manifest.entries.filter(e => e.type === 'dir'),
+    ...manifest.entries.filter(e => e.type !== 'dir')];
+  for (const e of ordered) {
+    const out = path.join(target, sourceDirName(e.src, manifest.sources[e.src]),
+      e.rel === '.' ? '' : e.rel);
+    if (e.type === 'dir') {
+      const st = await fsp.lstat(out).catch(() => null);
+      if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+        blocked.push({ src: e.src, rel: e.rel });
+        if (e.rel !== '.') {
+          conflicts++;
+          if (conflictSamples.length < 20) conflictSamples.push(e.rel);
+        }
+      }
+      continue;
+    }
     if (!core.isSafeRelPath(e.rel)) throw new Error(`Unsafe path in manifest: ${e.rel}`);
-    const out = path.join(target, sourceDirName(e.src, manifest.sources[e.src]), e.rel);
     if (e.type === 'symlink' && !core.symlinkStaysInside(
         path.join(target, sourceDirName(e.src, manifest.sources[e.src])), e.rel, e.linkTarget)) {
       refusedLinks++;
       continue;
     }
     if (e.type === 'file' || e.type === 'symlink') {
-      if (fs.existsSync(out) || await fsp.lstat(out).catch(() => null)) {
+      if (isBlocked(e.src, e.rel) ||
+          fs.existsSync(out) || await fsp.lstat(out).catch(() => null)) {
         conflicts++;
         if (conflictSamples.length < 20) conflictSamples.push(e.rel);
       } else if (e.type === 'file') { restoreFiles++; restoreBytes += e.size; }
@@ -625,22 +890,59 @@ async function restoreExecute(plan, { signal = null, onProgress = null } = {}) {
   if (isPseudoPath(target) || target === path.parse(target).root) {
     throw new Error('Restore location resolves to a system location; refusing to write there.');
   }
+  if (target !== plan.target) {
+    throw new Error('Restore location changed since the preview. Run the restore preview again.');
+  }
+  const realDest = await canonicalPath(dest);
+  if (core.isInside(realDest, target) || core.isInside(target, realDest)) {
+    throw new Error('Restore location must not overlap the snapshot destination.');
+  }
   const snapDir = await guardedSnapDir(dest, id);
+  if (manifest.id !== id) throw new Error('Snapshot manifest id does not match its folder.');
+  const dataRoot = await guardedDataRoot(snapDir);
   for (const e of manifest.entries) {
     if (e.rel !== '.' && !core.isSafeRelPath(e.rel)) {
       throw new Error(`Unsafe path in manifest: ${e.rel}`);
     }
   }
   let restored = 0, restoredBytes = 0, skippedExisting = 0, refusedLinks = 0;
+  const blocked = [];
+  const isBlocked = (src, rel) => blocked.some(b => b.src === src &&
+    (b.rel === '.' || rel === b.rel || rel.startsWith(b.rel + '/')));
   const dirs = manifest.entries.filter(e => e.type === 'dir')
     .sort((a, b) => a.rel.split('/').length - b.rel.split('/').length);
+  /* Folders that already existed at the target keep their own mode and
+     mtime: the final metadata pass must only touch folders this restore
+     created, never silently chmod/utimes the user's existing folders. */
+  const preExistingDirs = new Set();
+  try {
   for (const e of dirs) {
+    if (e.rel !== '.' && isBlocked(e.src, e.rel)) continue;
     checkCancel(signal);
     const out = path.join(target, sourceDirName(e.src, manifest.sources[e.src]),
       e.rel === '.' ? '' : e.rel);
+    // Every existing ancestor below the target must be a real folder:
+    // mkdir recursive would otherwise follow a planted symlink.
+    let cursor = target;
+    for (const part of path.relative(target, out).split(path.sep).filter(Boolean)) {
+      cursor = path.join(cursor, part);
+      const ast = await fsp.lstat(cursor).catch(() => null);
+      if (!ast) break;
+      if (ast.isSymbolicLink()) {
+        throw new Error(`Refusing to restore through a symbolic link: ${cursor}`);
+      }
+      if (!ast.isDirectory()) break;
+    }
     const st = await fsp.lstat(out).catch(() => null);
     if (st && st.isSymbolicLink()) throw new Error(`Refusing to restore through a symbolic link: ${out}`);
-    if (st && !st.isDirectory()) { skippedExisting++; continue; }
+    if (st && !st.isDirectory()) {
+      // A file where a folder belongs blocks only that subtree; the
+      // rest of the restore still proceeds and the skip is counted.
+      blocked.push({ src: e.src, rel: e.rel });
+      if (e.rel !== '.') skippedExisting++;
+      continue;
+    }
+    if (st) preExistingDirs.add(out);
     await fsp.mkdir(out, { recursive: true });
   }
   const files = manifest.entries.filter(e => e.type === 'file');
@@ -648,15 +950,26 @@ async function restoreExecute(plan, { signal = null, onProgress = null } = {}) {
   for (const e of manifest.entries) {
     checkCancel(signal);
     if (e.type === 'dir' || e.rel === '.') continue;
+    if (isBlocked(e.src, e.rel)) { skippedExisting++; continue; }
     const base = path.join(target, sourceDirName(e.src, manifest.sources[e.src]));
     const out = path.join(base, e.rel);
-    // Refuse if any existing parent component is a symlink escape.
+    // Refuse if the base or any existing parent component is a symlink
+    // escape (base included: a crafted manifest may lack root dirs in
+    // older snapshots, and links can be planted after the preview).
+    const baseStat = await fsp.lstat(base).catch(() => null);
+    if (baseStat && baseStat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink escape during restore: ${base}`);
+    }
+    if (baseStat && !baseStat.isDirectory()) { skippedExisting++; continue; }
     let cursor = base;
     for (const part of e.rel.split('/').slice(0, -1)) {
       cursor = path.join(cursor, part);
       const st = await fsp.lstat(cursor).catch(() => null);
       if (st && st.isSymbolicLink()) throw new Error(`Refusing symlink escape during restore: ${cursor}`);
+      if (st && !st.isDirectory()) { cursor = null; break; }
     }
+    if (!cursor) { skippedExisting++; continue; }
+    await fsp.mkdir(path.dirname(out), { recursive: true });
     if (await fsp.lstat(out).catch(() => null)) { skippedExisting++; continue; }
     if (e.type === 'symlink') {
       if (!core.symlinkStaysInside(base, e.rel, e.linkTarget)) { refusedLinks++; continue; }
@@ -664,8 +977,14 @@ async function restoreExecute(plan, { signal = null, onProgress = null } = {}) {
       restored++;
     } else if (e.type === 'file') {
       const srcFile = snapshotDataPath(snapDir, manifest, e);
-      await copyVerified(srcFile, out, e.sha256, signal);
-      await fsp.chmod(out, e.mode).catch(() => {});
+      const srcStat = await fsp.lstat(srcFile).catch(() => null);
+      if (!srcStat || srcStat.isSymbolicLink() || !srcStat.isFile()) {
+        throw new Error(`Snapshot file is missing or replaced: ${e.rel}`);
+      }
+      await assertInsideDataRoot(dataRoot, srcFile);
+      const published = await copyVerifiedAtomic(srcFile, out, e.sha256, signal);
+      if (!published) { skippedExisting++; continue; }
+      await fsp.chmod(out, e.mode & ~0o6000).catch(() => {});
       const when = new Date(e.mtimeMs);
       await fsp.utimes(out, when, when).catch(() => {});
       restored++; restoredBytes += e.size;
@@ -674,14 +993,23 @@ async function restoreExecute(plan, { signal = null, onProgress = null } = {}) {
     }
   }
   for (const e of [...dirs].reverse()) {
+    if (isBlocked(e.src, e.rel)) continue;
     const out = path.join(target, sourceDirName(e.src, manifest.sources[e.src]),
       e.rel === '.' ? '' : e.rel);
+    if (preExistingDirs.has(out)) continue;
     const st = await fsp.lstat(out).catch(() => null);
     if (st && st.isDirectory() && !st.isSymbolicLink()) {
-      await fsp.chmod(out, e.mode).catch(() => {});
+      await fsp.chmod(out, e.mode & ~0o6000).catch(() => {});
       const when = new Date(e.mtimeMs);
       await fsp.utimes(out, when, when).catch(() => {});
     }
+  }
+  } catch (e) {
+    // Partial restore is reported as such, never as success: what was
+    // already restored stays, nothing existing was overwritten.
+    throw new Error(`Restore stopped after ${restored} item(s) restored ` +
+      `(${skippedExisting} existing skipped). Already-restored files remain ` +
+      `in place; nothing was overwritten. Cause: ${e.message}`);
   }
   return { restored, restoredBytes, skippedExisting, refusedLinks, target };
 }
@@ -695,7 +1023,8 @@ async function deleteSnapshots(dest, ids) {
       snapDir = await guardedSnapDir(dest, id);
       const st = await fsp.lstat(snapDir);
       if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('Refused: not a real snapshot folder');
-      await readManifest(snapDir); // only delete folders that are real snapshots
+      const manifest = await readManifest(snapDir); // only real snapshots
+      if (manifest.id !== id) throw new Error('Refused: manifest id does not match its folder');
       await fsp.rm(snapDir, { recursive: true, force: false });
       results.push({ id, ok: true });
     } catch (e) { results.push({ id, ok: false, error: e.message }); }
@@ -706,15 +1035,23 @@ async function deleteSnapshots(dest, ids) {
 /* Actual disk usage of the repository, counting each inode once so
    hardlinked files are not double-counted. */
 async function repoUsage(dest) {
+  if (typeof dest !== 'string' || !path.isAbsolute(dest)) {
+    throw new Error('Destination must be an absolute path.');
+  }
+  const realDest = await canonicalPath(dest);
+  if (realDest === path.parse(realDest).root || isPseudoPath(realDest)) {
+    throw new Error('Refusing to scan a system location as a snapshot repository.');
+  }
   const seen = new Set();
-  let bytes = 0, files = 0, links = 0;
-  const stack = [dest];
+  let bytes = 0, files = 0, links = 0, visited = 0;
+  const stack = [realDest];
   let guard = 0;
-  while (stack.length && guard++ < 2000000) {
+  while (stack.length && guard++ < 2000000 && visited < 2000000) {
     const dir = stack.pop();
     let names;
     try { names = await fsp.readdir(dir); } catch { continue; }
     for (const name of names) {
+      if (++visited >= 2000000) break;
       const full = path.join(dir, name);
       const st = await fsp.lstat(full).catch(() => null);
       if (!st || st.isSymbolicLink()) continue;
@@ -735,5 +1072,5 @@ module.exports = {
   canonicalPath, isPseudoPath, guardedSnapDir,
   sourceDirName, readManifest, listSnapshots, previewSnapshot,
   createSnapshot, verifySnapshot, restorePreview, restoreExecute,
-  deleteSnapshots, repoUsage, fsInfo, freeBytes,
+  deleteSnapshots, repoUsage, fsInfo, freeBytes, copyVerifiedAtomic,
 };

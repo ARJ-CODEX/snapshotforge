@@ -129,3 +129,35 @@ recorded so later apps do not repeat them.
   main-process `withJob` claim, but delete-execute did not, so a delete
   could run mid-verify/restore of the same snapshot. Fix: delete now
   goes through `withJob` (claim before token consumption).
+
+## Self bug-hunt before reviewer (2026-12-25)
+
+- **Hardlink metadata mutation:** a mode/mtime-only change was hardlinked,
+  then chmod/utimes on the new snapshot mutated the previous snapshot's
+  shared inode. Fix: hardlink only when mode and mtime also match, and
+  apply metadata only to copied files. Lesson: hardlinked files share
+  metadata, not just content.
+- **Restore partial file:** a hash-mismatch/cancel during restore left a
+  corrupt partial at the final path, which later restores skipped as an
+  existing file. Fix: copy to a temp name, verify, hardlink-publish.
+- **Execute-time swaps:** restore target swapped to the destination, and
+  destination swapped to a symlink (mkdir ran before the guard), both
+  wrote outside the previewed location. Fix: re-validate identity and
+  overlap at execute time, guard before any mkdir.
+- **Crafted manifest crash:** out-of-range `src` crashed verify/restore
+  with a TypeError; extra empty folders passed verify. Fix: full
+  manifest validation with size/entry caps, extra folders reported,
+  unreadable files reported as problems instead of aborting verify.
+- **Schedule percent:** `%` in paths broke cron (newline) and systemd
+  (specifier). Fix: `\%` for cron, `%%` for systemd, control chars refused.
+- **Renderer false success:** settings save errors were swallowed after
+  state was already assigned; editing the form after preview kept the
+  old plan; Escape/backdrop left confirm promises hanging. Fix: save
+  with rollback and toast, preview invalidation on edit, modal dismiss
+  settles as not-confirmed, list results sequence-guarded.
+- **IPC sender guard** accepted any `file://` frame and the back-law
+  state channel had no guard. Fix: exact `index.html` path check shared
+  by both, permission handler, webview attach denied.
+- **Fresh checkout:** `bin/` is gitignored but packaging needs the hash
+  helper. Fix: `build:hash`/`predist:linux` builds it with Cargo or
+  fails with a clear message; build steps documented in README.

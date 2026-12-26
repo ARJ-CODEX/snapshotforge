@@ -7,3 +7,6 @@ bin/
 *.AppImage
 *.deb
 *.log
+.build-tmp/
+*.tmp
+.sim/

@@ -27,8 +27,8 @@ an atomic rename only when complete. Cancelling, or the disk filling up,
 removes the partial folder and publishes nothing.</li>
 </ol>
 <h2>How incremental snapshots work</h2>
-<p>A file whose SHA-256 matches the same path in the previous snapshot with
-the same sources is hardlinked: both snapshots share one copy on disk.
+<p>A file whose SHA-256, permissions, and timestamp match the same path in
+the previous snapshot with the same sources is hardlinked: both snapshots share one copy on disk.
 Changed and new files are copied and verified against their hash while
 copying. If hardlinking is impossible (for example across filesystems),
 SnapshotForge falls back to copying and reports the fallback count.
@@ -48,7 +48,7 @@ always before relying on an old snapshot.</p>
 <h2>Compare two snapshots</h2>
 <p>Open <strong>Compare</strong>, pick two snapshots, and see added,
 changed, and removed files plus the unchanged count. Comparison uses
-SHA-256 content, not timestamps.</p>
+SHA-256 content and file permissions, not timestamps.</p>
 <h2>Restore safely</h2>
 <ol>
 <li>Choose <strong>Restore</strong> on a snapshot and pick a target folder.</li>
@@ -72,12 +72,16 @@ it. Deletion is permanent; there is no trash step.</p>
 <p><strong>Schedule</strong> generates cron and systemd user timer text for
 you to review and install yourself. SnapshotForge never installs a schedule
 silently. The snippet runs the headless command
-<span class="mono">snapshotforge --create-snapshot --source … --dest …</span>,
+<span class="mono">snapshotforge --ozone-platform=headless --disable-gpu --create-snapshot --source … --dest …</span>,
 which performs the same preview, checks, and atomic publish, and exits
-non-zero on any failure.</p>
+non-zero on any failure. The snippet assumes the installed
+<span class="mono">snapshotforge</span> command is on your PATH (the .deb
+installs it as <span class="mono">/usr/bin/snapshotforge</span>); AppImage
+users should adjust the command path. Special or unreadable entries that
+are skipped are reported as a warning in the headless output.</p>
 <h2>Filesystem notes</h2>
 <p>The overview detects the filesystem type (for example btrfs, ext4, or
-tmpfs) of your destination and home. Hardlinks require the snapshots to
+tmpfs) of your destination. Hardlinks require the snapshots to
 live on one filesystem, which they do by design. On btrfs this app still
 makes file-level copies; it does not create btrfs subvolume snapshots.</p>
 <h2>Data safety</h2>
@@ -90,6 +94,9 @@ and file permissions if the data is sensitive.</li>
 can be used once, so a stale confirmation cannot act on changed data.</li>
 <li>If a file changes between preview and creation, creation stops and
 asks for a fresh preview instead of snapshotting inconsistent data.</li>
+<li>Stored snapshot folders keep owner access so verification, restore, and
+deletion can always traverse them; the manifest records the true
+permissions and restore applies those.</li>
 <li>SnapshotForge works fully offline and sends no data anywhere.</li>
 </ul>
 <h2>Troubleshooting</h2>

@@ -20,21 +20,48 @@ async function headless(args) {
   const sources = [];
   let dest = '', label = 'Scheduled snapshot', notes = '';
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--source') sources.push(args[++i]);
-    else if (args[i] === '--dest') dest = args[++i];
-    else if (args[i] === '--label') label = args[++i];
-    else if (args[i] === '--notes') notes = args[++i];
+    const arg = args[i];
+    if (arg === '--create-snapshot') continue;
+    if (!['--source', '--dest', '--label', '--notes'].includes(arg)) {
+      throw new Error(`Unknown argument: ${arg}. Usage: snapshotforge --create-snapshot --source <folder> --dest <folder> [--label <text>] [--notes <text>]`);
+    }
+    const value = args[++i];
+    if (value == null || value.startsWith('--')) {
+      throw new Error(`Missing value for ${arg}.`);
+    }
+    if (arg === '--source') sources.push(value);
+    else if (arg === '--dest') dest = value;
+    else if (arg === '--label') label = value;
+    else notes = value;
   }
   const preview = await engine.previewSnapshot({ sources, dest, rustBin: rustBin() });
   console.log(`Preview: ${preview.totals.files} files, ` +
     `${core.formatBytes(preview.totals.copiedBytes)} to copy, ` +
     `${core.formatBytes(preview.totals.linkedBytes)} to hardlink (${preview.hashEngine}).`);
+  if (preview.totals.skipped) {
+    console.error(`Warning: ${preview.totals.skipped} special or unreadable ` +
+      'entries were skipped and will not be in this snapshot.');
+  }
   const snap = await engine.createSnapshot(preview, { label, notes });
   console.log(`Snapshot ${snap.id} created at ${snap.dir}`);
   return snap;
 }
 if (process.argv.includes('--create-snapshot')) {
-  headless(process.argv.slice(2))
+  // Dev runs have the app path as argv[1]; packaged runs start straight
+  // with flags. Dropping a fixed slice would eat the first real flag
+  // of a packaged invocation whose flags are reordered.
+  const rawArgs = process.argv.slice(1);
+  if (rawArgs[0] && !rawArgs[0].startsWith('-')) rawArgs.shift();
+  /* Electron/Chromium switches the schedule snippets pass (headless ozone
+     platform so cron/systemd runs work without a display) are consumed by
+     the Electron binary but still appear in argv; drop them here. */
+  const electronSwitch = /^--(ozone-platform|disable-gpu|no-sandbox|disable-dev-shm-usage|disable-software-rasterizer)(=.*)?$/;
+  for (let i = rawArgs.length - 1; i >= 0; i--) {
+    if (electronSwitch.test(rawArgs[i])) rawArgs.splice(i, 1);
+  }
+  /* Dev runs put the app path after the switches (electron --ozone... .),
+     packaged runs have none; headless arguments start at the flag. */
+  headless(rawArgs.slice(rawArgs.indexOf('--create-snapshot')))
     .then(() => process.exit(0))
     .catch(e => { console.error(`SnapshotForge failed: ${e.message}`); process.exit(1); });
 } else {
@@ -50,23 +77,50 @@ function startApp() {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
 
   function settingsPath() { return path.join(app.getPath('userData'), 'settings.json'); }
+  let settingsWarning = '';
   async function loadSettings() {
     try {
+      const st = await fsp.lstat(settingsPath());
+      if (st.isSymbolicLink() || !st.isFile() || st.size > 1024 * 1024) {
+        throw new Error('settings file is not a regular file');
+      }
       const s = JSON.parse(await fsp.readFile(settingsPath(), 'utf8'));
       return {
-        sources: Array.isArray(s.sources) ? s.sources.filter(x => typeof x === 'string').slice(0, 32) : [],
-        dest: typeof s.dest === 'string' ? s.dest : '',
+        sources: Array.isArray(s.sources) ? s.sources
+          .filter(x => typeof x === 'string' && path.isAbsolute(x) && x.length <= 4096)
+          .slice(0, 32) : [],
+        dest: typeof s.dest === 'string' && path.isAbsolute(s.dest) &&
+          s.dest.length <= 4096 ? s.dest : '',
         label: typeof s.label === 'string' ? s.label.slice(0, 120) : '',
       };
-    } catch {
+    } catch (e) {
+      // A corrupt settings file must not silently reset the user's
+      // folders; say so, and leave the file untouched until they save.
+      if (e && e.code !== 'ENOENT') {
+        settingsWarning = 'Your saved settings could not be read and were ' +
+          'not changed on disk. Defaults are shown; saving will replace them.';
+      }
       return { sources: [path.join(os.homedir(), 'Documents')], dest: '', label: '' };
     }
   }
   async function saveSettings(s) {
+    // Never silently truncate a path into a different folder.
+    if (!s || typeof s !== 'object') throw new Error('Invalid settings.');
+    if (Array.isArray(s.sources) && s.sources.length > 32) {
+      throw new Error('At most 32 source folders.');
+    }
+    for (const x of (Array.isArray(s.sources) ? s.sources : [])) {
+      if (typeof x !== 'string' || !path.isAbsolute(x) || x.length > 4096) {
+        throw new Error(`Invalid source folder: ${String(x).slice(0, 120)}`);
+      }
+    }
+    if (typeof s.dest === 'string' && s.dest.length > 4096) {
+      throw new Error('Destination path is too long.');
+    }
     const clean = {
-      sources: (Array.isArray(s.sources) ? s.sources : [])
-        .filter(x => typeof x === 'string' && path.isAbsolute(x)).slice(0, 32),
-      dest: typeof s.dest === 'string' ? s.dest.slice(0, 4096) : '',
+      sources: Array.isArray(s.sources) ? s.sources : [],
+      dest: typeof s.dest === 'string' && (s.dest === '' || path.isAbsolute(s.dest))
+        ? s.dest : '',
       label: typeof s.label === 'string' ? s.label.slice(0, 120) : '',
     };
     const dir = path.dirname(settingsPath());
@@ -74,14 +128,22 @@ function startApp() {
     /* Atomic publish so a crash cannot truncate settings and make the
        next session silently reset them. */
     const tmp = path.join(dir, `settings.json.tmp-${crypto.randomBytes(6).toString('hex')}`);
-    const handle = await fsp.open(tmp, 'wx');
-    try { await handle.writeFile(JSON.stringify(clean, null, 1), 'utf8'); await handle.sync(); }
-    finally { await handle.close(); }
-    await fsp.rename(tmp, settingsPath());
+    try {
+      const handle = await fsp.open(tmp, 'wx');
+      try { await handle.writeFile(JSON.stringify(clean, null, 1), 'utf8'); await handle.sync(); }
+      finally { await handle.close(); }
+      await fsp.rename(tmp, settingsPath());
+    } catch (e) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw e;
+    }
     return clean;
   }
   function makePlan(kind, data) {
     for (const [k, v] of plans) if (v.expires < Date.now()) plans.delete(k);
+    // Plans hold whole previews/manifests; cap them so repeated preview
+    // clicks cannot grow main-process memory without bound.
+    while (plans.size >= 20) plans.delete(plans.keys().next().value);
     const token = crypto.randomBytes(18).toString('hex');
     plans.set(token, { kind, data, expires: Date.now() + 5 * 60 * 1000 });
     return token;
@@ -107,7 +169,15 @@ function startApp() {
   }
   function guard(event) {
     const frame = event.senderFrame;
-    if (!frame || !String(frame.url || '').startsWith('file://')) throw new Error('Blocked sender');
+    let ok = false;
+    try {
+      const url = new URL(String((frame && frame.url) || ''));
+      const filePath = decodeURIComponent(url.pathname);
+      ok = url.protocol === 'file:' && !url.host &&
+        path.basename(filePath) === 'index.html' &&
+        path.dirname(filePath) === __dirname;
+    } catch { ok = false; }
+    if (!ok) throw new Error('Blocked sender');
   }
   function handle(channel, fn) {
     ipcMain.handle(channel, async (event, payload) => { guard(event); return fn(payload || {}); });
@@ -117,7 +187,10 @@ function startApp() {
     return rest;
   };
 
-  handle('sf:state', async () => ({ settings: await loadSettings(), version: '1.0.2' }));
+  handle('sf:state', async () => {
+    const settings = await loadSettings();
+    return { settings, version: '1.0.3', settingsWarning };
+  });
   handle('sf:save-settings', s => saveSettings(s));
   handle('sf:pick-folder', async ({ title }) => {
     const r = await dialog.showOpenDialog(win, {
@@ -130,7 +203,11 @@ function startApp() {
     const preview = await engine.previewSnapshot({
       sources, dest, rustBin: rustBin(), signal, onProgress: progress('Hashing'),
     });
-    const token = makePlan('create', { preview, label, notes });
+    const token = makePlan('create', {
+      preview,
+      label: core.cleanLabel(label),
+      notes: core.cleanNotes(notes),
+    });
     const { entries, previousDir, ...rest } = preview;
     return { ...rest, token, entryCount: entries.length };
   }));
@@ -146,7 +223,9 @@ function startApp() {
     return { ok: true, wasRunning: !!activeJob };
   });
   handle('sf:list', async ({ dest }) => {
-    if (!dest || typeof dest !== 'string' || !path.isAbsolute(dest)) {
+    if (!dest || typeof dest !== 'string' || !path.isAbsolute(dest) ||
+        dest.length > 4096 ||
+        dest === path.parse(dest).root || engine.isPseudoPath(dest)) {
       return { snapshots: [], storage: null, fs: null };
     }
     const snapshots = await engine.listSnapshots(dest);
@@ -173,9 +252,16 @@ function startApp() {
     const mb = await engine.readManifest(await engine.guardedSnapDir(String(dest), b));
     const r = core.compareManifests(ma, mb);
     const slim = e => ({ rel: e.rel, src: e.src, size: e.size || 0, type: e.type });
+    // Exact counts, capped lists: a huge diff must not flood IPC/UI.
     return {
-      added: r.added.map(slim), removed: r.removed.map(slim),
-      changed: r.changed.map(c => ({ before: slim(c.before), after: slim(c.after) })),
+      added: r.added.slice(0, 500).map(slim),
+      removed: r.removed.slice(0, 500).map(slim),
+      changed: r.changed.slice(0, 500)
+        .map(c => ({ before: slim(c.before), after: slim(c.after) })),
+      counts: {
+        added: r.added.length, removed: r.removed.length,
+        changed: r.changed.length,
+      },
       unchanged: r.unchanged,
     };
   });
@@ -188,7 +274,9 @@ function startApp() {
   handle('sf:restore-execute', ({ token }) => withJob(signal =>
     engine.restoreExecute(takePlan(token, 'restore'), { signal, onProgress: progress('Restoring') })));
   handle('sf:delete-plan', async ({ dest, ids }) => {
-    if (!Array.isArray(ids) || !ids.length || ids.length > 500) throw new Error('Select at least one snapshot.');
+    if (!Array.isArray(ids) || !ids.length) throw new Error('Select at least one snapshot.');
+    if (ids.length > 500) throw new Error('Delete at most 500 snapshots at a time.');
+    ids = [...new Set(ids.map(String))];
     const all = await engine.listSnapshots(String(dest));
     const chosen = ids.map(id => all.find(s => s.id === id)).filter(Boolean);
     if (chosen.length !== ids.length) throw new Error('One selected snapshot no longer exists. Refresh and try again.');
@@ -213,9 +301,12 @@ function startApp() {
       keepNewest: Number(keepNewest), olderThanDays: Number(olderThanDays),
     });
     return {
-      candidates: candidates.map(s => ({
+      // Capped to the delete-plan limit so the offered action can
+      // actually run; the exact total is reported for repeat prunes.
+      candidates: candidates.slice(0, 500).map(s => ({
         id: s.id, label: s.label, createdAt: s.createdAt, bytes: s.totals.bytes,
       })),
+      totalCandidates: candidates.length,
       total: all.length,
     };
   });
@@ -240,7 +331,7 @@ function startApp() {
     return Promise.resolve().then(fn).finally(() => { backLawBusy--; });
   }
   const backLaw = installBackLaw({
-    app, dialog, ipcMain, appName: 'SnapshotForge',
+    app, dialog, ipcMain, appName: 'SnapshotForge', guardSender: guard,
     runningDetail: 'A snapshot job is running. Exiting will cancel it and remove the partial snapshot before closing; no snapshot will be published.',
     getRunning: () => !!activeJob,
     cleanup: async () => {
@@ -260,6 +351,9 @@ function startApp() {
     });
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', e => e.preventDefault());
+    win.webContents.on('will-attach-webview', e => e.preventDefault());
+    win.webContents.session.setPermissionRequestHandler((_wc, permission, cb) =>
+      cb(permission === 'clipboard-sanitized-write'));
     backLaw.guard(win);
     win.loadFile(path.join(__dirname, 'index.html'));
     if (process.argv.includes('--smoke')) runSmoke().catch(e => {

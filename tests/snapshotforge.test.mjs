@@ -71,7 +71,7 @@ test('core: compare, prune, fs detection, schedule quoting', () => {
   const mounts = '/dev/sda / ext4 rw 0 0\n/dev/sdb /home/user btrfs rw 0 0\n';
   assert.equal(core.fsTypeFromMounts(mounts, '/home/user/docs').type, 'btrfs');
   const s = core.scheduleSnippets({ sources: ["/home/u/it's"], dest: '/mnt/b', hour: 2, minute: 5 });
-  assert.match(s.cron, /5 2 \* \* \* snapshotforge --create-snapshot/);
+  assert.match(s.cron, /5 2 \* \* \* snapshotforge --ozone-platform=headless --disable-gpu --create-snapshot/);
   assert.match(s.cron, /it'\\''s/);
   assert.match(s.systemd, /OnCalendar=\*-\*-\* 02:05:00/);
 });

@@ -66,7 +66,8 @@ function compareManifests(a, b) {
   for (const [k, e] of mapB) {
     const old = mapA.get(k);
     if (!old) added.push(e);
-    else if (old.type !== e.type || old.sha256 !== e.sha256 || old.linkTarget !== e.linkTarget) {
+    else if (old.type !== e.type || old.sha256 !== e.sha256 ||
+        old.linkTarget !== e.linkTarget || old.mode !== e.mode) {
       changed.push({ before: old, after: e });
     } else unchanged++;
   }
@@ -119,16 +120,28 @@ function shellQuote(s) {
 function scheduleSnippets({ sources = [], dest = '', label = 'Scheduled snapshot', hour = 2, minute = 30 } = {}) {
   const h = Math.min(23, Math.max(0, Math.floor(Number(hour) || 0)));
   const m = Math.min(59, Math.max(0, Math.floor(Number(minute) || 0)));
+  for (const value of [...sources, dest, label]) {
+    if (/[\u0000-\u001f\u007f]/.test(String(value))) {
+      throw new Error('Schedule paths and label must not contain control characters or newlines.');
+    }
+  }
   const srcArgs = sources.map(s => `--source ${shellQuote(s)}`).join(' ');
-  const cmd = `snapshotforge --create-snapshot ${srcArgs} --dest ${shellQuote(dest)} --label ${shellQuote(label)}`;
-  const cron = `# SnapshotForge schedule (review, then add with: crontab -e)\n${m} ${h} * * * ${cmd}\n`;
+  /* The shipped command is the Electron binary: without a display (cron,
+     systemd user timer) its UI stack aborts with "Missing X server or
+     $DISPLAY" before main.js runs. --ozone-platform=headless (consumed by
+     Electron, filtered out in main.js) makes the scheduled run work. */
+  const cmd = `snapshotforge --ozone-platform=headless --disable-gpu --create-snapshot ${srcArgs} --dest ${shellQuote(dest)} --label ${shellQuote(label)}`;
+  // In a crontab, an unescaped % becomes a newline before the shell runs.
+  const cron = `# SnapshotForge schedule (review, then add with: crontab -e)\n${m} ${h} * * * ${cmd.replace(/%/g, '\\%')}\n`;
   const p = v => String(v).padStart(2, '0');
   const systemd = [
     '# ~/.config/systemd/user/snapshotforge.service',
     '[Unit]', 'Description=SnapshotForge scheduled snapshot', '',
-    '[Service]', 'Type=oneshot', `ExecStart=/usr/bin/snapshotforge --create-snapshot ` +
+    '[Service]', 'Type=oneshot',
+    // In systemd units % starts a specifier; %% is a literal percent.
+    (`ExecStart=/usr/bin/snapshotforge --ozone-platform=headless --disable-gpu --create-snapshot ` +
       sources.map(s => `--source ${shellQuote(s)}`).join(' ') +
-      ` --dest ${shellQuote(dest)} --label ${shellQuote(label)}`, '',
+      ` --dest ${shellQuote(dest)} --label ${shellQuote(label)}`).replace(/%/g, '%%'), '',
     '# ~/.config/systemd/user/snapshotforge.timer',
     '[Unit]', 'Description=Run SnapshotForge daily', '',
     '[Timer]', `OnCalendar=*-*-* ${p(h)}:${p(m)}:00`, 'Persistent=true', '',

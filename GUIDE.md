@@ -1,6 +1,6 @@
 # SnapshotForge User Guide
 
-Version 1.0.2. Download: https://github.com/ARJ-CODEX/snapshotforge/releases
+Version 1.0.3. Download: https://github.com/ARJ-CODEX/snapshotforge/releases
 
 By A.R.J. Project: https://github.com/ARJ-CODEX/snapshotforge
 ## What SnapshotForge does
@@ -32,7 +32,7 @@ Verify re-hashes every file in a snapshot and compares it with the manifest. Mis
 
 ## Compare two snapshots
 
-Open Compare, pick two snapshots, and see added, changed, and removed files plus the unchanged count. Comparison uses SHA-256 content, not timestamps.
+Open Compare, pick two snapshots, and see added, changed, and removed files plus the unchanged count. Comparison uses SHA-256 content and file permissions, not timestamps.
 
 ## Restore safely
 
@@ -50,7 +50,7 @@ Deleting always needs an explicit confirmation with an expiring plan. Prune prev
 
 ## Scheduling
 
-Schedule generates cron and systemd user timer text for you to review and install yourself. SnapshotForge never installs a schedule silently. The snippet runs the headless command snapshotforge --create-snapshot --source … --dest …, which performs the same preview, checks, and atomic publish, and exits non-zero on any failure.
+Schedule generates cron and systemd user timer text for you to review and install yourself. SnapshotForge never installs a schedule silently. The snippet runs the headless command snapshotforge --ozone-platform=headless --disable-gpu --create-snapshot --source … --dest …, which performs the same preview, checks, and atomic publish, and exits non-zero on any failure.
 
 ## Filesystem notes
 
@@ -66,6 +66,9 @@ and file permissions if the data is sensitive.
 can be used once, so a stale confirmation cannot act on changed data.
 - If a file changes between preview and creation, creation stops and
 asks for a fresh preview instead of snapshotting inconsistent data.
+- Stored snapshot folders keep owner access so verification, restore, and
+deletion can always traverse them; the manifest records the true
+permissions and restore applies those.
 - SnapshotForge works fully offline and sends no data anywhere.
 
 ## Troubleshooting

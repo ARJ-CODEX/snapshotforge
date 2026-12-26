@@ -33,8 +33,11 @@ Project: https://github.com/ARJ-CODEX/snapshotforge
   partial folder, and publish nothing.
 - Symbolic links are recorded, never followed; restore recreates only
   relative links that stay inside the target.
-- Destination validation refuses overlapping source/destination layouts,
-  filesystem-root destinations, and symlinked destinations.
+- Destination validation refuses overlapping source/destination layouts
+  and filesystem-root destinations; a destination reached through a
+  symbolic link is resolved to its real folder at preview, and a
+  destination or snapshots folder swapped for a link afterwards is
+  refused before anything is written or deleted.
 - Sandboxed renderer, context isolation, no Node integration, validated
   IPC, no shell execution, fully offline (`connect-src 'none'`).
 
@@ -48,7 +51,17 @@ that is stated honestly rather than hidden. The AppImage needs FUSE or
 Headless use (what the generated schedule snippets run):
 
 ```sh
-snapshotforge --create-snapshot --source ~/Documents --dest /mnt/backup/snapshotforge --label "Daily"
+snapshotforge --ozone-platform=headless --disable-gpu --create-snapshot --source ~/Documents --dest /mnt/backup/snapshotforge --label "Daily"
+```
+
+## Build from source
+
+Requires Node.js and Rust (Cargo) for the hash helper:
+
+```sh
+npm ci
+npm test
+npm run dist:linux   # builds bin/snapshotforge-hash first, then AppImage + .deb
 ```
 
 ## Documentation
@@ -63,7 +76,7 @@ Proprietary A.R.J license; see [LICENSE](LICENSE). A.R.J is the owner and
 sole credit. Verified bug reporters may opt in to contributor credit; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-SnapshotForge 1.0.2 is free and fully usable. A Pro and sponsor path is
+SnapshotForge 1.0.3 is free and fully usable. A Pro and sponsor path is
 planned but not active; there is no checkout in this release.
 
 ## Version 1.0.1 — closing and unsaved changes
@@ -77,7 +90,7 @@ After you confirm Exit, SnapshotForge stops its own helper processes and waits
 for cleanup, so no zombie or orphaned processes are left behind. Saved
 data and settings are preserved.
 
-Download SnapshotForge 1.0.2 (AppImage or .deb, Linux x86_64, unsigned) from
+Download SnapshotForge 1.0.3 (AppImage or .deb, Linux x86_64, unsigned) from
 the official releases page:
 https://github.com/ARJ-CODEX/snapshotforge/releases — verify your download
 against the published `SHA256SUMS` before installing.

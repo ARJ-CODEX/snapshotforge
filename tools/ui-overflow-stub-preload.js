@@ -21,7 +21,7 @@ contextBridge.exposeInMainWorld('snapshotForge', {
     dest: DEST, label: LONG,
   } }),
   pickFolder: async () => '/home/user/' + LONG + '/chosen-folder',
-  saveSettings: async () => ({ ok: true }),
+  saveSettings: async settings => settings,
   preview: async () => ({
     token: 'overflow-preview', previousId: snapshots[0].id,
     hashEngine: 'rust-sha256-' + LONG, destExists: true, enoughSpace: true,
