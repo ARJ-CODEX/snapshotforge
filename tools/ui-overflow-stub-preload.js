@@ -1,5 +1,5 @@
 'use strict';
-/* SnapshotForge overflow-audit stub by A.R.J. Hostile seeded data only:
+/* SnapshotForge overflow-audit stub. Hostile seeded data only:
    long unbroken paths, labels, ids, notes and huge counts/sizes.
    No filesystem access. */
 const { contextBridge } = require('electron');
@@ -18,7 +18,10 @@ contextBridge.exposeInMainWorld('snapshotForge', {
   reportExitState: () => {},
   state: async () => ({ settings: {
     sources: ['/home/user/' + LONG + '/documents', '/home/user/' + LONG + '/pictures'],
-    dest: DEST, label: LONG,
+    dest: DEST, label: LONG, excludes: ['*.log', LONG + '/**'],
+    profiles: [{ name: LONG, sources: [], dest: DEST, label: '', notes: '',
+      excludes: [], retention: { keepNewest: 5, daily: 7, weekly: 4, monthly: 6 } }],
+    retention: { keepNewest: 5, daily: 7, weekly: 4, monthly: 6 },
   } }),
   pickFolder: async () => '/home/user/' + LONG + '/chosen-folder',
   saveSettings: async settings => settings,
@@ -28,7 +31,8 @@ contextBridge.exposeInMainWorld('snapshotForge', {
     fs: { type: 'ext4-' + LONG }, freeBytes: 123456789012345678,
     totals: { files: 123456789, bytes: 9876543210987654, dirs: 9876543,
       symlinks: 1234567, copiedFiles: 87654321, copiedBytes: 8765432109876543,
-      linkedFiles: 76543210, linkedBytes: 7654321098765432, skipped: 123456 },
+      linkedFiles: 76543210, linkedBytes: 7654321098765432, skipped: 123456, excluded: 654321 },
+    excludedSamples: [{ rel: LONG + '/debug.log', pattern: '*.log' }],
   }),
   create: async () => ({ id: snapshots[0].id, totals: snapshots[0].totals }),
   cancel: async () => ({ ok: true }),
@@ -63,6 +67,14 @@ contextBridge.exposeInMainWorld('snapshotForge', {
     systemd: '[Service]\nExecStart=/usr/bin/snapshotforge --destination ' + DEST +
       ' --label ' + LONG + '\n[Timer]\nOnCalendar=*-*-* 02:30:00',
   }),
+  search: async () => ({ query: LONG, total: 1234567, truncated: true,
+    snapshotsSearched: 98765,
+    results: [{ snapshotId: snapshots[0].id, label: LONG,
+      createdAt: snapshots[0].createdAt, src: 0,
+      rel: LONG + '/' + LONG + '/report.pdf', type: 'file',
+      size: 9876543210987654, key: '0:' + LONG + '/report.pdf' }] }),
+  exportEncrypted: async () => ({ cancelled: false, path: DEST + '/x.sfvault', bytes: 123456789 }),
+  importEncrypted: async () => ({ cancelled: true }),
   openGithub: async () => {},
   onProgress: () => {},
 });

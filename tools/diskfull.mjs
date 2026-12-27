@@ -1,4 +1,4 @@
-/* Disk-full regression test by A.R.J: preview with space on tmpfs, fill
+/* Disk-full regression test: preview with space on tmpfs, fill
    the filesystem, creation must fail loudly, publish nothing, and leave
    no .partial folder. Regression for the unhandled WriteStream ENOSPC
    crash found on 2026-12-16. */

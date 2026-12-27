@@ -46,11 +46,11 @@
     "linux": {
       "artifactName": "SnapshotForge-${version}-linux-${arch}.${ext}",
       "category": "Utility",
-      "description": "SnapshotForge by A.R.J: file-level snapshots of user folders with hardlinked incremental copies, SHA-256 manifest verification, compare, safe restore, prune preview, and schedule snippets. Not bootable system rollback. https://github.com/ARJ-CODEX/snapshotforge",
+      "description": "SnapshotForge: file-level snapshots of user folders with hardlinked incremental copies, SHA-256 manifest verification, compare, safe restore, prune preview, and schedule snippets. Not bootable system rollback. https://github.com/ARJ-CODEX/snapshotforge",
       "desktop": {
         "entry": {
           "Categories": "Utility;Archiving;",
-          "Comment": "File snapshots with hardlinks and verification by A.R.J",
+          "Comment": "File snapshots with hardlinks and verification",
           "Keywords": "snapshot;backup;restore;verify;hardlink;ubuntu;",
           "Name": "SnapshotForge",
           "StartupWMClass": "SnapshotForge"
@@ -59,7 +59,7 @@
       "icon": "icon-512.png",
       "maintainer": "A.R.J <ARJ-CODEX@users.noreply.github.com>",
       "syncDesktopName": true,
-      "synopsis": "File-level snapshots with hardlinks and SHA-256 verification by A.R.J.",
+      "synopsis": "File-level snapshots with hardlinks and SHA-256 verification.",
       "target": [
         {
           "arch": [
@@ -77,7 +77,7 @@
     },
     "productName": "SnapshotForge"
   },
-  "description": "SnapshotForge by A.R.J: file-level snapshots for Ubuntu user data with hardlinked incremental copies, SHA-256 manifests, integrity verification, compare, and safe restore.",
+  "description": "SnapshotForge: file-level snapshots for Ubuntu user data with hardlinked incremental copies, SHA-256 manifests, integrity verification, compare, and safe restore.",
   "desktopName": "SnapshotForge",
   "devDependencies": {
     "electron": "^35.0.0",
@@ -95,5 +95,5 @@
     "build:hash": "node tools/build-hash.mjs",
     "predist:linux": "node tools/build-hash.mjs"
   },
-  "version": "1.0.4"
+  "version": "1.0.11"
 }

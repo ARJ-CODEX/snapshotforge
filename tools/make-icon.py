@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SnapshotForge icon by A.R.J: stacked snapshot layers with a gold
+"""SnapshotForge icon: stacked snapshot layers with a gold
 aperture ring and vivid red record dot on glossy black, transparent
 outside the frame, no white anywhere, artwork inset for launcher masks."""
 from PIL import Image, ImageDraw, ImageFilter

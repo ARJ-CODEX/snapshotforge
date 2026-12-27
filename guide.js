@@ -10,7 +10,8 @@ any time and tampering or disk damage is detected.</p>
 snapshots of your data, not bootable system rollback. SnapshotForge cannot
 restore your operating system, boot loader, or applications, even on btrfs.
 Snapshots are <strong>not encrypted</strong>; anyone who can read the
-destination folder can read the snapshot contents.</div>
+destination folder can read the snapshot contents. A snapshot can
+optionally be exported as a password-encrypted archive (below).</div>
 <h2>Create a snapshot</h2>
 <ol>
 <li>Open <strong>Create</strong>. Add one or more source folders.</li>
@@ -21,11 +22,26 @@ source may be inside it. A different disk is strongly recommended.</li>
 every file and reports counts, total size, how much would be copied versus
 hardlinked, free space, and the destination filesystem type. Nothing is
 written during preview.</li>
-<li>Press <strong>Create snapshot</strong> and confirm. Files are written to
+<li>Press <strong>Create snapshot</strong> and confirm. Before writing,
+SnapshotForge re-checks that nothing changed since the preview and that
+the previous snapshot used for hardlinks is still there, so the confirmed
+copy and hardlink counts are exact; if anything changed, creation stops
+and asks for a fresh preview. Files are written to
 a hidden <span class="mono">.partial-…</span> folder first and published by
 an atomic rename only when complete. Cancelling, or the disk filling up,
 removes the partial folder and publishes nothing.</li>
 </ol>
+<h2>Exclude patterns and saved profiles</h2>
+<p>In <strong>Create</strong>, add exclude patterns one per line. Patterns
+are relative to each source folder and case-sensitive:
+<span class="mono">*.log</span> and <span class="mono">node_modules</span>
+match at any depth, <span class="mono">build/**</span> excludes a whole
+folder tree, <span class="mono">src/*.tmp</span> matches one level, and a
+trailing <span class="mono">/</span> matches folders only. The dry-run
+preview lists exactly which entries were excluded, and the patterns are
+recorded in the snapshot manifest. Save the whole form (sources,
+destination, label, notes, excludes, retention tiers) as a named backup
+profile and load it again later; up to 50 profiles are kept.</p>
 <h2>How incremental snapshots work</h2>
 <p>A file whose SHA-256, permissions, and timestamp match the same path in
 the previous snapshot with the same sources is hardlinked: both snapshots share one copy on disk.
@@ -53,19 +69,51 @@ SHA-256 content and file permissions, not timestamps.</p>
 <ol>
 <li>Choose <strong>Restore</strong> on a snapshot and pick a target folder.</li>
 <li>Review the restore preview: files and bytes to restore, existing files
-that would conflict, and symbolic links that will be refused.</li>
-<li>Confirm to restore. Existing files are <strong>never deleted or
-overwritten</strong>; conflicts are skipped and counted. Symbolic links are
+that would conflict, symbolic links that will be refused, and free
+space at the restore location. If the location cannot hold the files,
+restore refuses before writing anything.</li>
+<li>Confirm to restore. If stored entries of the snapshot are missing or
+replaced, the snapshot is damaged and restore is refused before anything
+is written (an intact selective restore from it still works). Existing
+files are <strong>never deleted or
+overwritten</strong>; conflicts are skipped and counted. If a restore stops
+partway (cancel, disk full, a planted link), files already restored
+stay in place and the message says exactly how many were restored and
+skipped; a partial restore is never reported as success. Symbolic links are
 recreated only when their relative target stays inside the restore folder;
 absolute or escaping links are refused. Restored files are verified against
 the manifest hash while copying and keep their permissions and timestamps.</li>
 </ol>
 <p>Restoring into a fresh empty folder, then moving files yourself, is the
 safest pattern.</p>
+<h2>Search files and restore selectively</h2>
+<p>Open <strong>Search files</strong>, type a file name or path fragment,
+and SnapshotForge searches the stored paths of every snapshot at the
+destination. Tick entries from one snapshot and choose
+<strong>Restore selected</strong> to restore only those files or folders
+(a folder includes its subtree). The same never-overwrite rules apply.</p>
+<h2>Encrypted archives</h2>
+<p>On the Snapshots screen, <strong>Encrypted archive</strong> exports one
+snapshot as a single password-encrypted <span class="mono">.sfvault</span>
+file (scrypt key derivation and AES-256-GCM). The archive is re-decrypted
+and hash-verified before it is published, and the password is never
+stored. Choosing a location where a file already exists always asks for
+explicit confirmation before that file is replaced. <strong>Import encrypted archive</strong> decrypts an archive back
+into the current destination and publishes it as a snapshot only after
+the authentication tag and every file hash verify; an existing snapshot
+is never overwritten, and a wrong password or damaged archive imports
+nothing. The password cannot be recovered if forgotten — use at least 12
+characters and keep it somewhere safe. Snapshots in the repository stay
+unencrypted; only the archive file is encrypted.</p>
 <h2>Delete and prune</h2>
 <p>Deleting always needs an explicit confirmation with an expiring plan.
-<strong>Prune</strong> previews snapshots outside a keep-newest or age
-policy; the newest snapshot is always kept. Deleting one snapshot never
+<strong>Prune</strong> previews snapshots outside the policy: keep-newest
+(up to 100,000), daily/weekly/monthly retention tiers (up to 3,660 days,
+520 weeks, 240 months; the newest snapshot of each of the
+last days, Monday-start weeks, and months), and an optional age limit.
+The same limits apply to saved profiles, and the preview always uses the
+saved values shown.
+The newest snapshot is always kept. Deleting one snapshot never
 damages others: hardlinked content survives while any snapshot references
 it. Deletion is permanent; there is no trash step.</p>
 <h2>Scheduling</h2>
@@ -89,7 +137,8 @@ makes file-level copies; it does not create btrfs subvolume snapshots.</p>
 <li>Keep at least one copy on a different physical disk; snapshots on the
 same disk do not survive disk failure.</li>
 <li>Snapshots are unencrypted. Protect the destination with disk encryption
-and file permissions if the data is sensitive.</li>
+and file permissions if the data is sensitive, or export encrypted
+archives for copies that leave the machine.</li>
 <li>Preview plans and delete/restore plans expire after five minutes and
 can be used once, so a stale confirmation cannot act on changed data.</li>
 <li>If a file changes between preview and creation, creation stops and

@@ -3,7 +3,7 @@ name = "snapshotforge-hash"
 version = "1.0.0"
 edition = "2021"
 license = "LicenseRef-A.R.J"
-description = "Parallel SHA-256 file hasher for SnapshotForge by A.R.J"
+description = "Parallel SHA-256 file hasher for SnapshotForge"
 
 [dependencies]
 sha2 = "0.10"

@@ -1,4 +1,4 @@
-// SnapshotForge parallel SHA-256 hasher by A.R.J.
+// SnapshotForge parallel SHA-256 hasher. Owner: A.R.J.
 // Protocol: NUL-separated absolute file paths on stdin; one JSON object
 // per line on stdout: {"path": "...", "hash": "<sha256 hex>"} or
 // {"path": "...", "error": "..."}. Symlinks are refused, never followed.
@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::mpsc;
 
 fn hash_file(path: &str) -> Result<String, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -61,7 +61,7 @@ fn json_escape(s: &str) -> String {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--version" {
-        println!("snapshotforge-hash 1.0.0 by A.R.J");
+        println!("snapshotforge-hash 1.0.0");
         return ExitCode::SUCCESS;
     }
     let mut input = Vec::new();
@@ -85,10 +85,50 @@ fn main() -> ExitCode {
         .unwrap_or(2)
         .clamp(1, 8);
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::with_capacity(paths.len()));
+    let completed = AtomicUsize::new(0);
+    // Stream each result as its file finishes and heartbeat while a
+    // single huge file hashes: the caller idle-kills only a silent
+    // (frozen) helper, never a long healthy hash, and progress in
+    // the UI stays live instead of freezing until the whole batch.
+    let (tx, rx) = mpsc::channel::<String>();
+    let writer = std::thread::spawn(move || {
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        while let Ok(line) = rx.recv() {
+            if writeln!(lock, "{line}").is_err() || lock.flush().is_err() {
+                return false;
+            }
+        }
+        true
+    });
+    let heartbeat_tx = tx.clone();
     std::thread::scope(|scope| {
+        let hb_completed = &completed;
+        let hb_paths = &paths;
+        scope.spawn(move || {
+            let mut waited_ms = 0u64;
+            while hb_completed.load(Ordering::Relaxed) < hb_paths.len() {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                waited_ms += 250;
+                if waited_ms >= 5000
+                    && hb_completed.load(Ordering::Relaxed) < hb_paths.len()
+                {
+                    waited_ms = 0;
+                    if heartbeat_tx
+                        .send("{\"heartbeat\":true}".to_string())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
         for _ in 0..workers.min(paths.len().max(1)) {
-            scope.spawn(|| loop {
+            let tx = tx.clone();
+            let next = &next;
+            let completed = &completed;
+            let paths = &paths;
+            scope.spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= paths.len() {
                     break;
@@ -105,18 +145,17 @@ fn main() -> ExitCode {
                         json_escape(&e)
                     ),
                 };
-                results.lock().unwrap().push((i, line));
+                let sent = tx.send(line).is_ok();
+                completed.fetch_add(1, Ordering::Relaxed);
+                if !sent {
+                    break;
+                }
             });
         }
     });
-    let mut rows = results.into_inner().unwrap();
-    rows.sort_by_key(|(i, _)| *i);
-    let stdout = io::stdout();
-    let mut lock = stdout.lock();
-    for (_, line) in rows {
-        if writeln!(lock, "{line}").is_err() {
-            return ExitCode::FAILURE;
-        }
+    drop(tx);
+    match writer.join() {
+        Ok(true) => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
     }
-    ExitCode::SUCCESS
 }

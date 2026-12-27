@@ -18,23 +18,28 @@ function rustBin() {
    atomic publish as the GUI. Exits non-zero on any failure. */
 async function headless(args) {
   const sources = [];
+  const excludes = [];
   let dest = '', label = 'Scheduled snapshot', notes = '';
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--create-snapshot') continue;
-    if (!['--source', '--dest', '--label', '--notes'].includes(arg)) {
-      throw new Error(`Unknown argument: ${arg}. Usage: snapshotforge --create-snapshot --source <folder> --dest <folder> [--label <text>] [--notes <text>]`);
+    if (!['--source', '--dest', '--label', '--notes', '--exclude'].includes(arg)) {
+      throw new Error(`Unknown argument: ${arg}. Usage: snapshotforge --create-snapshot --source <folder> --dest <folder> [--label <text>] [--notes <text>] [--exclude <pattern>]...`);
     }
     const value = args[++i];
     if (value == null || value.startsWith('--')) {
       throw new Error(`Missing value for ${arg}.`);
     }
     if (arg === '--source') sources.push(value);
+    else if (arg === '--exclude') excludes.push(value);
     else if (arg === '--dest') dest = value;
     else if (arg === '--label') label = value;
     else notes = value;
   }
-  const preview = await engine.previewSnapshot({ sources, dest, rustBin: rustBin() });
+  const preview = await engine.previewSnapshot({ sources, dest, excludes, rustBin: rustBin() });
+  if (preview.totals.excluded) {
+    console.log(`Excluded by pattern: ${preview.totals.excluded} entr(ies) not included.`);
+  }
   console.log(`Preview: ${preview.totals.files} files, ` +
     `${core.formatBytes(preview.totals.copiedBytes)} to copy, ` +
     `${core.formatBytes(preview.totals.linkedBytes)} to hardlink (${preview.hashEngine}).`);
@@ -85,6 +90,17 @@ function startApp() {
         throw new Error('settings file is not a regular file');
       }
       const s = JSON.parse(await fsp.readFile(settingsPath(), 'utf8'));
+      let profiles = [], excludes = [];
+      try { profiles = core.cleanProfiles(s.profiles || []); }
+      catch {
+        settingsWarning = 'Your saved backup profiles could not be read and were ' +
+          'not changed on disk. Saving settings will replace them.';
+      }
+      try { excludes = core.normalizeExcludes(s.excludes || []); }
+      catch {
+        settingsWarning = 'Your saved exclude patterns could not be read and were ' +
+          'not changed on disk. Saving settings will replace them.';
+      }
       return {
         sources: Array.isArray(s.sources) ? s.sources
           .filter(x => typeof x === 'string' && path.isAbsolute(x) && x.length <= 4096)
@@ -92,6 +108,13 @@ function startApp() {
         dest: typeof s.dest === 'string' && path.isAbsolute(s.dest) &&
           s.dest.length <= 4096 ? s.dest : '',
         label: typeof s.label === 'string' ? s.label.slice(0, 120) : '',
+        excludes, profiles,
+        retention: (() => {
+          try {
+            return core.cleanProfile({ name: 'x', sources: [], dest: '',
+              retention: s.retention }).retention;
+          } catch { return { keepNewest: 5, daily: 7, weekly: 4, monthly: 6 }; }
+        })(),
       };
     } catch (e) {
       // A corrupt settings file must not silently reset the user's
@@ -100,7 +123,7 @@ function startApp() {
         settingsWarning = 'Your saved settings could not be read and were ' +
           'not changed on disk. Defaults are shown; saving will replace them.';
       }
-      return { sources: [path.join(os.homedir(), 'Documents')], dest: '', label: '' };
+      return { sources: [path.join(os.homedir(), 'Documents')], dest: '', label: '', excludes: [], profiles: [], retention: { keepNewest: 5, daily: 7, weekly: 4, monthly: 6 } };
     }
   }
   async function saveSettings(s) {
@@ -122,6 +145,10 @@ function startApp() {
       dest: typeof s.dest === 'string' && (s.dest === '' || path.isAbsolute(s.dest))
         ? s.dest : '',
       label: typeof s.label === 'string' ? s.label.slice(0, 120) : '',
+      excludes: core.normalizeExcludes(s.excludes || []),
+      profiles: core.cleanProfiles(s.profiles || []),
+      retention: core.cleanProfile({ name: 'x', sources: [], dest: '',
+        retention: s.retention }).retention,
     };
     const dir = path.dirname(settingsPath());
     await fsp.mkdir(dir, { recursive: true });
@@ -189,7 +216,7 @@ function startApp() {
 
   handle('sf:state', async () => {
     const settings = await loadSettings();
-    return { settings, version: '1.0.4', settingsWarning };
+    return { settings, version: '1.0.11', settingsWarning };
   });
   handle('sf:save-settings', s => saveSettings(s));
   handle('sf:pick-folder', async ({ title }) => {
@@ -199,9 +226,9 @@ function startApp() {
     });
     return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
   });
-  handle('sf:preview', ({ sources, dest, label, notes }) => withJob(async signal => {
+  handle('sf:preview', ({ sources, dest, label, notes, excludes }) => withJob(async signal => {
     const preview = await engine.previewSnapshot({
-      sources, dest, rustBin: rustBin(), signal, onProgress: progress('Hashing'),
+      sources, dest, excludes: excludes || [], rustBin: rustBin(), signal, onProgress: progress('Hashing'),
     });
     const token = makePlan('create', {
       preview,
@@ -265,8 +292,9 @@ function startApp() {
       unchanged: r.unchanged,
     };
   });
-  handle('sf:restore-plan', async ({ dest, id, target }) => {
-    const plan = await engine.restorePreview(String(dest), String(id), String(target));
+  handle('sf:restore-plan', async ({ dest, id, target, selection }) => {
+    const plan = await engine.restorePreview(String(dest), String(id), String(target),
+      selection == null ? null : selection);
     const token = makePlan('restore', plan);
     const { manifest, ...rest } = plan;
     return { ...rest, token };
@@ -291,14 +319,16 @@ function startApp() {
   // Delete is a mutating job like create/restore: it must hold the same
   // main-process claim, or it could delete a snapshot mid-verify/restore.
   // withJob claims before takePlan runs, so a refused delete keeps its plan.
-  handle('sf:delete-execute', ({ token }) => withJob(async () => {
+  handle('sf:delete-execute', ({ token }) => withJob(async signal => {
     const { dest, ids } = takePlan(token, 'delete');
-    return { results: await engine.deleteSnapshots(dest, ids) };
+    return { results: await engine.deleteSnapshots(dest, ids,
+      { signal, onProgress: progress('Deleting') }) };
   }));
-  handle('sf:prune-plan', async ({ dest, keepNewest, olderThanDays }) => {
+  handle('sf:prune-plan', async ({ dest, keepNewest, olderThanDays, daily, weekly, monthly }) => {
     const all = await engine.listSnapshots(String(dest));
-    const candidates = core.pruneCandidates(all, {
+    const candidates = core.pruneCandidatesTiered(all, {
       keepNewest: Number(keepNewest), olderThanDays: Number(olderThanDays),
+      daily: Number(daily), weekly: Number(weekly), monthly: Number(monthly),
     });
     return {
       // Capped to the delete-plan limit so the offered action can
@@ -310,13 +340,60 @@ function startApp() {
       total: all.length,
     };
   });
-  handle('sf:schedule', ({ sources, dest, label, hour, minute }) => {
+  handle('sf:schedule', ({ sources, dest, label, hour, minute, excludes }) => {
     const clean = engine.validatePaths(sources, dest);
     return core.scheduleSnippets({
-      sources: clean.sources, dest: clean.dest,
+      sources: clean.sources, dest: clean.dest, excludes: excludes || [],
       label: core.cleanLabel(label, 'Scheduled snapshot'), hour, minute,
     });
   });
+  handle('sf:search', ({ dest, query }) =>
+    engine.searchSnapshots(String(dest), String(query || '')));
+  /* Encrypted archive: the password travels only in this IPC call, is
+     never stored, logged, or put in a plan. File choice is a native
+     dialog here in the main process, never a renderer-supplied path. */
+  handle('sf:export-encrypted', ({ dest, id, password }) => withJob(async signal => {
+    if (!core.isValidSnapshotId(id)) throw new Error('Invalid snapshot id.');
+    const r = await dialog.showSaveDialog(win, {
+      title: 'Export encrypted archive',
+      defaultPath: `snapshotforge-${id}.sfvault`,
+      filters: [{ name: 'SnapshotForge encrypted archive', extensions: ['sfvault'] }],
+    });
+    if (r.canceled || !r.filePath) return { cancelled: true };
+    /* The native save dialog does not reliably ask about replacing an
+       existing file on every desktop, so the app asks itself. Without
+       this explicit confirmation the engine refuses to overwrite, and
+       the engine replaces only that exact confirmed file: a file
+       created or swapped in during encryption is never overwritten. */
+    let overwrite = false;
+    if (fs.existsSync(r.filePath)) {
+      const answer = await dialog.showMessageBox(win, {
+        type: 'warning',
+        title: 'Replace existing archive?',
+        message: 'A file already exists at the chosen archive location.',
+        detail: `${r.filePath}\n\nReplacing it permanently deletes the ` +
+          'existing file. The new archive is verified before it is published.',
+        buttons: ['Cancel', 'Replace existing file'],
+        defaultId: 0, cancelId: 0, noLink: true,
+      });
+      if (answer.response !== 1) return { cancelled: true };
+      overwrite = true;
+    }
+    const out = await engine.exportEncryptedArchive(String(dest), String(id),
+      r.filePath, String(password || ''), { overwrite, signal, onProgress: progress('Encrypting') });
+    return { cancelled: false, ...out };
+  }));
+  handle('sf:import-encrypted', ({ dest, password }) => withJob(async signal => {
+    const r = await dialog.showOpenDialog(win, {
+      title: 'Import encrypted archive',
+      properties: ['openFile'],
+      filters: [{ name: 'SnapshotForge encrypted archive', extensions: ['sfvault'] }],
+    });
+    if (r.canceled || !r.filePaths.length) return { cancelled: true };
+    const snap = await engine.importEncryptedArchive(String(dest), r.filePaths[0],
+      String(password || ''), { signal, onProgress: progress('Decrypting') });
+    return { cancelled: false, ...stripManifest(snap) };
+  }));
   handle('sf:open-github', async () => {
     await shell.openExternal('https://github.com/ARJ-CODEX/snapshotforge');
     return { ok: true };
@@ -444,7 +521,7 @@ function startApp() {
         `document.querySelector('#pruneResult').textContent.length>10`, 30000);
       await js(`document.querySelector('#schedBtn').click()`);
       results.scheduleShown = await waitFor(
-        `document.querySelector('#cronText') && document.querySelector('#cronText').value.includes('snapshotforge --create-snapshot')`, 30000);
+        `document.querySelector('#cronText') && document.querySelector('#cronText').value.includes('--create-snapshot')`, 30000);
       // Guide, support, overview, narrow + reduced motion
       for (const v of ['guide', 'support', 'overview']) {
         await js(`document.querySelector('[data-view="${v}"]').click()`);

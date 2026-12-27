@@ -1,5 +1,5 @@
 'use strict';
-/* SnapshotForge visual overflow audit by A.R.J: every view at 800x600,
+/* SnapshotForge visual overflow audit: every view at 800x600,
    1024x768 and 1280x800, each also with a 22px root font, using hostile
    seeded data (long unbroken labels, paths, device names and huge
    numbers) from tools/ui-overflow-stub-preload.js. Asserts the document
@@ -51,7 +51,7 @@ app.whenReady().then(async () => {
     }
     return ok;
   }
-  const views = ['overview', 'create', 'snapshots', 'compare', 'prune', 'guide', 'support'];
+  const views = ['overview', 'create', 'snapshots', 'search', 'compare', 'prune', 'guide', 'support'];
   for (const rootFont of ['', '22px']) {
     for (const [w, h] of [[800, 600], [1024, 768], [1280, 800]]) {
       win.setSize(w, h);
@@ -79,6 +79,17 @@ app.whenReady().then(async () => {
   await sleep(200);
   await js(`document.querySelector('[data-delete]').click()`);
   await audit('delete-modal @800x600 root22');
+  await js(`document.querySelector('#mCancel').click()`);
+  await sleep(200);
+  await js(`document.querySelector('[data-view="search"]').click()`);
+  await sleep(250);
+  await js(`document.querySelector('#searchInput').value = 'report'`);
+  await js(`document.querySelector('#searchBtn').click()`);
+  await audit('search-result @800x600 root22');
+  await js(`document.querySelector('[data-view="snapshots"]').click()`);
+  await sleep(250);
+  await js(`document.querySelector('[data-export]').click()`);
+  await audit('export-password-modal @800x600 root22');
   await js(`document.querySelector('#mCancel').click()`);
   await sleep(200);
   await js(`document.querySelector('[data-view="compare"]').click()`);

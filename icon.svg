@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <!-- SnapshotForge icon by A.R.J: gold aperture over red snapshot layers
+  <!-- SnapshotForge icon: gold aperture over red snapshot layers
        on glossy black, transparent outside the frame, no white. -->
   <defs>
     <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">

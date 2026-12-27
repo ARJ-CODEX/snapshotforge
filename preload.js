@@ -17,6 +17,9 @@ contextBridge.exposeInMainWorld('snapshotForge', {
   deleteExecute: req => ipcRenderer.invoke('sf:delete-execute', req),
   prunePlan: req => ipcRenderer.invoke('sf:prune-plan', req),
   schedule: req => ipcRenderer.invoke('sf:schedule', req),
+  search: req => ipcRenderer.invoke('sf:search', req),
+  exportEncrypted: req => ipcRenderer.invoke('sf:export-encrypted', req),
+  importEncrypted: req => ipcRenderer.invoke('sf:import-encrypted', req),
   openGithub: () => ipcRenderer.invoke('sf:open-github'),
   onProgress: cb => ipcRenderer.on('sf:progress', (_e, data) => cb(data)),
 });

@@ -1,4 +1,4 @@
-/* SnapshotForge heavy real-usage simulation by A.R.J.
+/* SnapshotForge heavy real-usage simulation.
    Thousands of files, unicode names, symlinks, incremental correctness,
    tamper detection, byte-identical restore, cancel, disk-full on tmpfs,
    Rust vs JS hashing benchmark, and the headless schedule command. */
