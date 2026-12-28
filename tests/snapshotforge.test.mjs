@@ -14,7 +14,16 @@ const rustBin = fs.existsSync(RUST) ? RUST : null;
 
 async function fixture(t) {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'sf-test-'));
-  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  t.after(async () => {
+    const unlock = async (dir) => {
+      try { await fsp.chmod(dir, 0o755); } catch {}
+      let entries = [];
+      try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch {}
+      for (const e of entries) if (e.isDirectory()) await unlock(path.join(dir, e.name));
+    };
+    await unlock(root);
+    await fsp.rm(root, { recursive: true, force: true });
+  });
   const src = path.join(root, 'data');
   const dest = path.join(root, 'repo');
   await fsp.mkdir(path.join(src, 'sub', 'deep'), { recursive: true });
